@@ -113,18 +113,24 @@ export function CameraStage({
   const mediaRecorderRef = React.useRef<MediaRecorder | null>(null)
   const chunksRef = React.useRef<Blob[]>([])
   const timerRef = React.useRef<number | null>(null)
+  const countdownTimerRef = React.useRef<number | null>(null)
+  const cancelUploadOnStopRef = React.useRef<boolean>(false)
+  const recordStartMsRef = React.useRef<number>(0)
+  const isRecordingRef = React.useRef<boolean>(false)
   const darkSkeletonRef = React.useRef<boolean>(false)
   const lastFramingStatusRef = React.useRef<string>("no_person")
   const lastTrackedPtsRef = React.useRef<number>(-1)
 
   const [isCameraOn, setIsCameraOn] = React.useState(false)
   const [cameraError, setCameraError] = React.useState<string | null>(null)
+  const [recordNotice, setRecordNotice] = React.useState<string | null>(null)
+  const [countdown, setCountdown] = React.useState<number | null>(null)
   const [isRecording, setIsRecording] = React.useState(false)
   const [recordDuration, setRecordDuration] = React.useState(0)
   const [darkSkeletonMode, setDarkSkeletonMode] = React.useState(false)
   const [cameraRatio, setCameraRatio] = React.useState<"16:9" | "4:3">("4:3")
   const [compactCameraView, setCompactCameraView] = React.useState(false)
-  const [mirrorPreview, setMirrorPreview] = React.useState(false)
+  const [mirrorPreview, setMirrorPreview] = React.useState(true)
   const [framingHint, setFramingHint] = React.useState<{
     status: "ok" | "too_close" | "too_low" | "no_hands" | "no_person"
     message: string
@@ -146,6 +152,10 @@ export function CameraStage({
   React.useEffect(() => {
     darkSkeletonRef.current = darkSkeletonMode
   }, [darkSkeletonMode])
+
+  React.useEffect(() => {
+    isRecordingRef.current = isRecording
+  }, [isRecording])
 
   // Khi có samplePlaybackData mới -> phát từ frame 0
   React.useEffect(() => {
@@ -591,11 +601,21 @@ export function CameraStage({
       }
 
       let busy = false
-      const tick = async () => {
+      let lastSendAt = 0
+      const tick = async (now: number) => {
         if (!active) return
         const video = videoRef.current
-        if (video && video.readyState >= 2 && !busy && holisticInstance) {
+        // Giãn tần suất preview khi đang ghi hình để nhường CPU cho MediaRecorder ghi mượt 30fps
+        const minIntervalMs = isRecordingRef.current ? 100 : 60
+        if (
+          video &&
+          video.readyState >= 2 &&
+          !busy &&
+          holisticInstance &&
+          now - lastSendAt >= minIntervalMs
+        ) {
           busy = true
+          lastSendAt = now
           try {
             await holisticInstance.send({ image: video })
           } catch {
@@ -623,8 +643,25 @@ export function CameraStage({
     }
   }, [isCameraOn, drawHolisticSkeleton])
 
-  const stopRecording = React.useCallback(() => {
+  const cancelCountdown = React.useCallback(() => {
+    if (countdownTimerRef.current) {
+      window.clearInterval(countdownTimerRef.current)
+      countdownTimerRef.current = null
+    }
+    setCountdown(null)
+  }, [])
+
+  const stopRecording = React.useCallback((cancelUpload = false) => {
+    cancelCountdown()
+    if (cancelUpload) {
+      cancelUploadOnStopRef.current = true
+    }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.requestData()
+      } catch {
+        // ignore if unsupported in current state
+      }
       mediaRecorderRef.current.stop()
     }
     if (timerRef.current) {
@@ -632,11 +669,12 @@ export function CameraStage({
       timerRef.current = null
     }
     setIsRecording(false)
-  }, [])
+  }, [cancelCountdown])
 
   const stopCamera = React.useCallback(() => {
-    stopRecording()
+    stopRecording(true)
     setRecordDuration(0)
+    setRecordNotice(null)
     const stream = videoRef.current?.srcObject as MediaStream | null
     stream?.getTracks().forEach((track) => track.stop())
     if (videoRef.current) {
@@ -656,17 +694,18 @@ export function CameraStage({
       const oldStream = videoRef.current?.srcObject as MediaStream | null
       oldStream?.getTracks().forEach((track) => track.stop())
 
+      // Độ phân giải 640x480 / 960x540 khớp tối đa 640px của backend và nhẹ gấp ~3-4 lần 1280x960
       const constraints: MediaTrackConstraints =
         ratio === "4:3"
           ? {
-              width: { ideal: 1280 },
-              height: { ideal: 960 },
+              width: { ideal: 640 },
+              height: { ideal: 480 },
               aspectRatio: { ideal: 4 / 3 },
               frameRate: { ideal: 30 },
             }
           : {
-              width: { ideal: 1280 },
-              height: { ideal: 720 },
+              width: { ideal: 960 },
+              height: { ideal: 540 },
               aspectRatio: { ideal: 16 / 9 },
               frameRate: { ideal: 30 },
             }
@@ -729,17 +768,23 @@ export function CameraStage({
     }
   }
 
-  const handleStartRecording = React.useCallback(() => {
+  const startActualRecording = React.useCallback(() => {
     const stream = videoRef.current?.srcObject as MediaStream | null
     if (!stream) return
 
     chunksRef.current = []
+    cancelUploadOnStopRef.current = false
+    setRecordNotice(null)
+
+    // Ưu tiên VP8 vì nhẹ CPU gấp nhiều lần VP9 khi vừa ghi vừa chạy MediaPipe preview
     let mimeType = "video/webm"
     if (typeof MediaRecorder !== "undefined") {
-      if (MediaRecorder.isTypeSupported("video/webm;codecs=vp9")) {
-        mimeType = "video/webm;codecs=vp9"
+      if (MediaRecorder.isTypeSupported("video/webm;codecs=vp8")) {
+        mimeType = "video/webm;codecs=vp8"
       } else if (MediaRecorder.isTypeSupported("video/webm")) {
         mimeType = "video/webm"
+      } else if (MediaRecorder.isTypeSupported("video/webm;codecs=vp9")) {
+        mimeType = "video/webm;codecs=vp9"
       } else if (MediaRecorder.isTypeSupported("video/mp4")) {
         mimeType = "video/mp4"
       }
@@ -753,6 +798,18 @@ export function CameraStage({
         }
       }
       recorder.onstop = () => {
+        const shouldCancel = cancelUploadOnStopRef.current
+        cancelUploadOnStopRef.current = false
+        if (shouldCancel) {
+          chunksRef.current = []
+          return
+        }
+        const elapsedMs = Date.now() - recordStartMsRef.current
+        if (elapsedMs < 650) {
+          chunksRef.current = []
+          setRecordNotice("Thời lượng quay quá ngắn (dưới 0.7 giây). Hãy giữ và thực hiện trọn động tác rồi mới bấm Dừng.")
+          return
+        }
         if (chunksRef.current.length > 0) {
           const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "video/webm" })
           const ext = blob.type.includes("mp4") ? "mp4" : "webm"
@@ -761,6 +818,7 @@ export function CameraStage({
         }
       }
 
+      recordStartMsRef.current = Date.now()
       recorder.start(100)
       mediaRecorderRef.current = recorder
       setIsRecording(true)
@@ -781,11 +839,29 @@ export function CameraStage({
           }
           setIsRecording(false)
         }
-      }, 500)
+      }, 250)
     } catch (err) {
       console.error("Lỗi khi khởi động MediaRecorder:", err)
     }
   }, [onUploadVideo])
+
+  const handleStartRecording = React.useCallback(() => {
+    const stream = videoRef.current?.srcObject as MediaStream | null
+    if (!stream) return
+    cancelCountdown()
+    setRecordNotice(null)
+    let remaining = 2
+    setCountdown(remaining)
+    countdownTimerRef.current = window.setInterval(() => {
+      remaining -= 1
+      if (remaining <= 0) {
+        cancelCountdown()
+        startActualRecording()
+      } else {
+        setCountdown(remaining)
+      }
+    }, 800)
+  }, [cancelCountdown, startActualRecording])
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
@@ -809,7 +885,7 @@ export function CameraStage({
               <Button
                 size="sm"
                 variant="outline"
-                disabled={isRecording}
+                disabled={isRecording || countdown !== null}
                 onClick={() => {
                   void handleToggleCameraRatio()
                 }}
@@ -1001,81 +1077,105 @@ export function CameraStage({
                       ? "border-amber-400/85"
                       : "border-slate-300/45"
                 }`}
-              >
+              />
+            </div>
+
+            {countdown !== null && (
+              <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-slate-950/45 backdrop-blur-[1px]">
+                <div className="flex size-20 items-center justify-center rounded-full border-4 border-primary bg-slate-950/85 text-4xl font-extrabold text-white shadow-lg">
+                  {countdown}
+                </div>
+                <span className="rounded-full bg-slate-950/85 px-3.5 py-1 text-xs font-semibold text-white">
+                  Đưa cả 2 tay lên trước ngực để chuẩn bị ký hiệu...
+                </span>
+              </div>
+            )}
+
+            <div className="pointer-events-none absolute inset-0 flex flex-col justify-between p-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex items-center gap-2 rounded-full bg-background/85 px-3 py-1.5 text-xs font-medium backdrop-blur-md shadow-sm">
+                  {isRecording ? (
+                    <>
+                      <span className="size-2.5 animate-ping rounded-full bg-red-600" />
+                      <span className="font-semibold text-red-600 dark:text-red-400">
+                        Đang thu cử chỉ: 00:{String(recordDuration).padStart(2, "0")}s (Nghỉ 0.5s giữa các câu hoặc bấm Dừng)
+                      </span>
+                    </>
+                  ) : countdown !== null ? (
+                    <>
+                      <span className="size-2.5 animate-pulse rounded-full bg-amber-500" />
+                      <span className="font-semibold text-amber-600 dark:text-amber-300">
+                        Chuẩn bị ghi hình sau {countdown}s...
+                      </span>
+                    </>
+                  ) : trackerError ? (
+                    <>
+                      <span className="size-2.5 rounded-full bg-amber-500" />
+                      <span className="text-amber-700 dark:text-amber-300">{trackerError}</span>
+                    </>
+                  ) : !isTrackerReady ? (
+                    <>
+                      <Loader2 className="size-3.5 animate-spin text-primary" />
+                      <span>Đang khởi tạo mô hình MediaPipe Holistic 137 điểm...</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="size-2 animate-ping rounded-full bg-success" />
+                      <span>
+                        Cơ thể: {trackedStats.pose ? "✓" : "—"} • Mặt: {trackedStats.face ? "✓" : "—"} • Tay trái:{" "}
+                        <strong className={trackedStats.leftHand ? "text-emerald-500" : "text-muted-foreground"}>
+                          {trackedStats.leftHand ? "✓" : "Chưa thấy"}
+                        </strong>{" "}
+                        • Tay phải:{" "}
+                        <strong className={trackedStats.rightHand ? "text-orange-500" : "text-muted-foreground"}>
+                          {trackedStats.rightHand ? "✓" : "Chưa thấy"}
+                        </strong>
+                      </span>
+                    </>
+                  )}
+                </div>
+
                 <span
-                  className={`absolute top-2 right-2 rounded-full px-2.5 py-0.5 text-[11px] font-medium backdrop-blur-sm ${
+                  className={`rounded-full px-2.5 py-1 text-[11px] font-medium backdrop-blur-sm ${
                     framingHint.status === "ok"
-                      ? "bg-emerald-950/80 text-emerald-300"
+                      ? "bg-emerald-950/85 text-emerald-300"
                       : framingHint.status === "too_close" || framingHint.status === "too_low"
-                        ? "bg-amber-950/85 text-amber-300"
-                        : "bg-slate-950/75 text-slate-200"
+                        ? "bg-amber-950/90 text-amber-300"
+                        : "bg-slate-950/80 text-slate-200"
                   }`}
                 >
                   {framingHint.message}
                 </span>
               </div>
-            </div>
 
-            <div className="pointer-events-none absolute inset-0 flex flex-col justify-between p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 rounded-full bg-background/85 px-3 py-1.5 text-xs font-medium backdrop-blur-md shadow-sm">
-                {isRecording ? (
-                  <>
-                    <span className="size-2.5 animate-ping rounded-full bg-red-600" />
-                    <span className="font-semibold text-red-600 dark:text-red-400">
-                      Đang thu cử chỉ: 00:${String(recordDuration).padStart(2, "0")}s (Nghỉ 0.5s giữa các câu hoặc bấm Dừng)
-                    </span>
-                  </>
-                ) : trackerError ? (
-                  <>
-                    <span className="size-2.5 rounded-full bg-amber-500" />
-                    <span className="text-amber-700 dark:text-amber-300">{trackerError}</span>
-                  </>
-                ) : !isTrackerReady ? (
-                  <>
-                    <Loader2 className="size-3.5 animate-spin text-primary" />
-                    <span>Đang khởi tạo mô hình MediaPipe Holistic 137 điểm...</span>
-                  </>
-                ) : (
-                  <>
-                    <span className="size-2 animate-ping rounded-full bg-success" />
-                    <span>
-                      Cơ thể: {trackedStats.pose ? "✓" : "—"} • Mặt: {trackedStats.face ? "✓" : "—"} • Tay trái:{" "}
-                      <strong className={trackedStats.leftHand ? "text-emerald-500" : "text-muted-foreground"}>
-                        {trackedStats.leftHand ? "✓" : "Chưa thấy"}
-                      </strong>{" "}
-                      • Tay phải:{" "}
-                      <strong className={trackedStats.rightHand ? "text-orange-500" : "text-muted-foreground"}>
-                        {trackedStats.rightHand ? "✓" : "Chưa thấy"}
-                      </strong>
-                    </span>
-                  </>
-                )}
+              <div className="flex flex-wrap items-center justify-center gap-4 self-center rounded-full bg-slate-950/80 px-4 py-1 text-xs font-medium text-white backdrop-blur-md">
+                <span className="flex items-center gap-1.5 text-[#00e68c]">
+                  <span className="size-2.5 rounded-full bg-[#00e68c]" />
+                  Xanh lá: Tay trái (21 điểm)
+                </span>
+                <span className="flex items-center gap-1.5 text-[#ff783c]">
+                  <span className="size-2.5 rounded-full bg-[#ff783c]" />
+                  Cam: Tay phải (21 điểm)
+                </span>
+                <span className="flex items-center gap-1.5 text-[#00c8dc]">
+                  <span className="size-2.5 rounded-full bg-[#00c8dc]" />
+                  Xanh dương: Cơ thể (25 điểm)
+                </span>
+                <span className="flex items-center gap-1.5 text-slate-300">
+                  <span className="size-2 rounded-full bg-slate-300" />
+                  Chấm xám: Mặt (70 điểm)
+                </span>
               </div>
             </div>
-
-            <div className="flex flex-wrap items-center justify-center gap-4 self-center rounded-full bg-slate-950/80 px-4 py-1 text-xs font-medium text-white backdrop-blur-md">
-              <span className="flex items-center gap-1.5 text-[#00e68c]">
-                <span className="size-2.5 rounded-full bg-[#00e68c]" />
-                Xanh lá: Tay trái (21 điểm)
-              </span>
-              <span className="flex items-center gap-1.5 text-[#ff783c]">
-                <span className="size-2.5 rounded-full bg-[#ff783c]" />
-                Cam: Tay phải (21 điểm)
-              </span>
-              <span className="flex items-center gap-1.5 text-[#00c8dc]">
-                <span className="size-2.5 rounded-full bg-[#00c8dc]" />
-                Xanh dương: Cơ thể (25 điểm)
-              </span>
-              <span className="flex items-center gap-1.5 text-slate-300">
-                <span className="size-2 rounded-full bg-slate-300" />
-                Chấm xám: Mặt (70 điểm)
-              </span>
-            </div>
-          </div>
           </>
         )}
       </div>
+
+      {recordNotice && (
+        <div className="rounded-lg border border-warning/50 bg-warning/10 px-3 py-2 text-xs font-medium text-warning-foreground">
+          ⚠️ {recordNotice}
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2.5">
         {!isCameraOn ? (
@@ -1095,10 +1195,20 @@ export function CameraStage({
                 size="lg"
                 variant="destructive"
                 className="flex-1 font-semibold animate-pulse"
-                onClick={stopRecording}
+                onClick={() => stopRecording(false)}
               >
                 <Square className="size-4 fill-current" />
                 Dừng &amp; Dịch Ngay (00:{String(recordDuration).padStart(2, "0")}s)
+              </Button>
+            ) : countdown !== null ? (
+              <Button
+                size="lg"
+                variant="secondary"
+                className="flex-1 font-semibold"
+                onClick={cancelCountdown}
+              >
+                <Square className="size-4" />
+                Hủy Chuẩn Bị ({countdown}s...)
               </Button>
             ) : (
               <Button
@@ -1115,7 +1225,7 @@ export function CameraStage({
             <Button
               size="lg"
               variant="secondary"
-              disabled={isRecording}
+              disabled={isRecording || countdown !== null}
               onClick={handleToggleCamera}
             >
               <CameraOff />
@@ -1135,7 +1245,7 @@ export function CameraStage({
           size="lg"
           variant="outline"
           loading={isAnalyzing}
-          disabled={isRecording}
+          disabled={isRecording || countdown !== null}
           onClick={() => fileInputRef.current?.click()}
         >
           <Upload />
@@ -1146,7 +1256,7 @@ export function CameraStage({
           <Button
             size="lg"
             variant="outline"
-            disabled={isRecording}
+            disabled={isRecording || countdown !== null}
             onClick={onSimulateUnknownSign}
             className="border-warning/60 text-warning-foreground hover:bg-warning/10"
             title="Giả lập tình huống bệnh nhân ra ký hiệu chưa có trong từ điển AI để kiểm thử 5 phương án Fallback"

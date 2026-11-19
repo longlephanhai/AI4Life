@@ -247,3 +247,28 @@ export function mergeCapturedClauses(clauses: CapturedVslClause[]): {
   }
 }
 
+/** Chuẩn hóa danh sách gợi ý OOD từ Feature Bank thành câu tiếng Việt hoàn chỉnh, loại trùng lặp. */
+export function formatOodSuggestions(
+  rawMatches?: string[] | null,
+  limit = 3,
+): string[] {
+  if (!rawMatches || rawMatches.length === 0) return []
+  const seen = new Set<string>()
+  const formatted: string[] = []
+
+  for (const item of rawMatches) {
+    const cleaned = (item || "").trim().replace(/\s+([.?!,])/g, "$1")
+    if (!cleaned) continue
+    const key = cleaned.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+
+    const capitalized = cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
+    const sentence = /[.?!]$/.test(capitalized) ? capitalized : `${capitalized}.`
+    formatted.push(sentence)
+    if (formatted.length >= limit) break
+  }
+
+  return formatted
+}
+

@@ -50,6 +50,8 @@ export interface MotionDiagnostics {
   has_right_hand: boolean
   clauses?: string[] | null
   clause_items?: ClauseRecognitionItem[] | null
+  ood_similarity?: number | null
+  ood_top_matches?: string[] | null
 }
 
 export interface RecognizeResponse {

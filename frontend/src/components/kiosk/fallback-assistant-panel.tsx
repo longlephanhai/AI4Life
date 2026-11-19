@@ -30,6 +30,8 @@ interface FallbackAssistantPanelProps {
   isRecognized: boolean
   recognitionStatus: RecognitionStatus
   fallbackMessage: string | null
+  oodSuggestions?: string[]
+  oodSimilarity?: number | null
   onRetryCamera: () => void
   onPlaySampleGuide: () => void
   onApplyFallbackText: (text: string, glossLabel: string) => void
@@ -243,6 +245,8 @@ function SeverityAndDurationControls({
 export function FallbackAssistantPanel({
   isRecognized,
   fallbackMessage,
+  oodSuggestions = [],
+  oodSimilarity = null,
   onRetryCamera,
   onPlaySampleGuide,
   onApplyFallbackText,
@@ -346,6 +350,38 @@ export function FallbackAssistantPanel({
           PA 5: Gọi Nhân Viên / Phiên Dịch Viên
         </Button>
       </div>
+
+      {/* Gợi ý 1 chạm từ OOD Feature Bank khi AI bắt được câu gần giống */}
+      {oodSuggestions.length > 0 && (
+        <div className="flex flex-col gap-2 rounded-xl border border-primary/30 bg-primary/5 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-primary">
+              <Sparkles className="size-3.5 shrink-0" />
+              <span>Ý bạn có phải một trong các câu gần nhất dưới đây? (Chạm 1 lần để chọn)</span>
+            </div>
+            {typeof oodSimilarity === "number" && (
+              <Badge variant="outline" className="border-primary/30 bg-background text-[10px] font-semibold tabular-nums text-primary">
+                Độ khớp tham chiếu: {Math.round(oodSimilarity * 100)}%
+              </Badge>
+            )}
+          </div>
+          <div className="flex flex-col gap-1.5">
+            {oodSuggestions.map((suggestion, idx) => (
+              <button
+                key={`${suggestion}-${idx}`}
+                type="button"
+                onClick={() => onApplyFallbackText(suggestion, "GỢI-Ý-AI")}
+                className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border bg-background px-3 py-2 text-left text-xs font-semibold text-foreground transition-colors hover:border-primary hover:bg-primary/10"
+              >
+                <span>“{suggestion}”</span>
+                <span className="shrink-0 rounded-md bg-primary/10 px-2 py-0.5 text-[11px] font-semibold text-primary">
+                  Chọn câu này
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Thanh chọn 4 phương án chạm (Zero-Typing) */}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">

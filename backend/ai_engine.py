@@ -383,15 +383,16 @@ class VSLInferenceEngine:
         avg_prob = float(np.mean(token_probs)) if token_probs else 0.0
         hyp = self.trans_vocab.decode(preds[0].tolist())
         hyp_norm = self._normalize_clause_key(" ".join(hyp))
-        ood_sim = ood_info["max_sim"] if ood_info else None
-        ood_matches = ood_info["top_candidates"][:3] if ood_info else []
-
         # Chặn các câu "hố hút" hay đoán nhầm khi mất tay / quay webcam gần
         BLOCKED_ATTRACTOR_CLAUSES = {
             "tôi cao 1 mét 60",
             "tôi cảm thấy bình thường",
             "tôi bình thường",
         }
+        ood_sim = ood_info["max_sim"] if ood_info else None
+        raw_ood_matches = ood_info["top_candidates"] if ood_info else []
+        ood_matches = [m for m in raw_ood_matches if m not in BLOCKED_ATTRACTOR_CLAUSES][:3]
+
         if hyp_norm in BLOCKED_ATTRACTOR_CLAUSES:
             logger.info(f"[AI Engine] Đã chặn câu dễ nhầm: '{hyp_norm}' (avg_prob={avg_prob:.3f})")
             return {
@@ -402,7 +403,7 @@ class VSLInferenceEngine:
                 "translation": "",
                 "confidence": round(min(avg_prob, 0.35), 3),
                 "ood_similarity": round(ood_sim, 3) if ood_sim is not None else None,
-                "ood_top_matches": [m for m in ood_matches if m not in BLOCKED_ATTRACTOR_CLAUSES],
+                "ood_top_matches": ood_matches,
             }
 
         # 6. Chặn Out-of-Vocabulary: kết hợp Softmax + Feature Bank để chống tự tin ảo
@@ -427,9 +428,9 @@ class VSLInferenceEngine:
                 f"in_top5={in_top_bank}, top1_match={is_top1_match}, hyp='{hyp_norm}', top1='{ood_matches[0] if ood_matches else ''}'"
             )
             if (
-                ood_sim < 0.74
-                or (ood_sim < 0.86 and not in_top_bank)
-                or (ood_sim < 0.78 and not is_top1_match)
+                ood_sim < 0.69
+                or (ood_sim < 0.80 and not in_top_bank)
+                or (ood_sim < 0.74 and not is_top1_match)
             ):
                 conf = round(min(avg_prob, ood_sim * 0.8), 3)
                 return {
@@ -677,6 +678,31 @@ class VSLInferenceEngine:
             return merged
         return None
 
+    def _trim_idle_hand_edges(self, frames_kp, margin: int = 4, min_keep: int = 18):
+        """
+        Cắt bớt khoảng chờ không thấy bàn tay ở đầu/cuối video quay trực tiếp
+        (lúc người dùng đưa tay từ chuột lên hoặc hạ tay xuống bấm Dừng),
+        giúp căn chỉnh cửa sổ thời gian sát với động tác ký hiệu thực tế.
+        """
+        import numpy as np
+
+        T = len(frames_kp)
+        if T <= min_keep:
+            return frames_kp
+
+        lhand = frames_kp[:, 285:348]
+        rhand = frames_kp[:, 348:411]
+        hand_present = (np.abs(lhand).sum(axis=-1) > 0) | (np.abs(rhand).sum(axis=-1) > 0)
+        active_idxs = np.where(hand_present)[0]
+        if len(active_idxs) == 0:
+            return frames_kp
+
+        start = max(0, int(active_idxs[0]) - margin)
+        end = min(T, int(active_idxs[-1]) + margin + 1)
+        if (end - start) < min_keep:
+            return frames_kp
+        return frames_kp[start:end]
+
     def predict_keypoints(self, frames_kp, sent_key: Optional[str] = None) -> dict:
         """
         Chạy suy luận trực tiếp trên mảng keypoints (T, 411) qua mô hình PyTorch SLTModel.
@@ -684,6 +710,7 @@ class VSLInferenceEngine:
         """
         if self.is_ready:
             try:
+                frames_kp = self._trim_idle_hand_edges(frames_kp)
                 T_total = len(frames_kp)
                 max_seq_len = int(self.cfg["data"]["max_seq_len"])
 
@@ -1003,14 +1030,25 @@ class VSLInferenceEngine:
         # Bù đắp nội suy các frame mất tay để chuỗi chuyển động liên tục
         kp_interp = self._interpolate_hands(raw_arr)
 
-        # Kiểm tra tính hợp lệ của timestamp; nếu webm không ghi POS_MSEC thì dùng fallback_fps
+        # Kiểm tra và sửa nhẹ timestamp của file .webm từ MediaRecorder:
+        # Chrome hay ghi trùng POS_MSEC giữa các frame hoặc 0.0 ở cuối; không nên vứt cả mảng chỉ vì vài frame trùng.
         ts_arr = np.asarray(timestamps_sec, dtype=np.float64)
-        valid_ts = (
-            len(ts_arr) >= 2
-            and np.all(np.diff(ts_arr) > 0)
-            and (ts_arr[-1] - ts_arr[0]) > 0.05
-        )
-        if not valid_ts:
+        if len(ts_arr) >= 2:
+            diffs = np.diff(ts_arr)
+            pos_ratio = float((diffs > 0).mean())
+            if pos_ratio >= 0.5 and float(np.max(ts_arr) - ts_arr[0]) > 0.1:
+                # Loại bỏ điểm tụt lùi (VD frame cuối bằng 0) bằng tích lũy cực đại rồi trải đều các frame trùng mốc
+                ts_mono = np.maximum.accumulate(ts_arr)
+                # Nếu cuối chuỗi bị kẹt cùng 1 giá trị với frame trước, tăng nhẹ theo bước trung bình
+                valid_diffs = diffs[diffs > 0]
+                step = float(np.median(valid_diffs)) if len(valid_diffs) > 0 else (1.0 / fallback_fps)
+                for i in range(1, len(ts_mono)):
+                    if ts_mono[i] <= ts_mono[i - 1]:
+                        ts_mono[i] = ts_mono[i - 1] + step * 0.5
+                ts_arr = ts_mono
+            else:
+                ts_arr = np.arange(len(kp_interp), dtype=np.float64) / fallback_fps
+        else:
             ts_arr = np.arange(len(kp_interp), dtype=np.float64) / fallback_fps
 
         kp_30fps = self._resample_to_fps(kp_interp, ts_arr, target_fps=30.0)

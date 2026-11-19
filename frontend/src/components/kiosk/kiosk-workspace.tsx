@@ -11,6 +11,7 @@ import { useToast } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import {
   extractClausesFromRecognition,
+  formatOodSuggestions,
   mergeCapturedClauses,
   resolveVslDisplayText,
   type CapturedVslClause,
@@ -69,6 +70,8 @@ export function KioskWorkspace() {
   >([])
   const [isAppendingClause, setIsAppendingClause] = React.useState(false)
   const [appendNotice, setAppendNotice] = React.useState<string | null>(null)
+  const [oodSuggestions, setOodSuggestions] = React.useState<string[]>([])
+  const [oodSimilarity, setOodSimilarity] = React.useState<number | null>(null)
 
   // Người dùng chủ động mở bảng chạm trực quan Zero-Typing (khi không thuộc ký hiệu hoặc muốn chọn lại)
   const [forceShowFallback, setForceShowFallback] = React.useState(false)
@@ -128,6 +131,8 @@ export function KioskWorkspace() {
           setIsRecognized(recognized)
           setRecognitionStatus(rec.recognition_status ?? "recognized")
           setFallbackMessage(rec.fallback_message ?? null)
+          setOodSuggestions([])
+          setOodSimilarity(null)
           setGlosses(rec.gloss_sequence)
           setTranslation(rec.translation)
           setVslText(
@@ -175,6 +180,8 @@ export function KioskWorkspace() {
     const msg =
       "Phương thức 1 (Ký hiệu) chưa nhận diện chắc chắn cử chỉ vừa rồi. Hệ thống đã kích hoạt 5 Phương án dự phòng để đảm bảo an toàn."
     setFallbackMessage(msg)
+    setOodSuggestions([])
+    setOodSimilarity(null)
     setGlosses([])
     setTranslation("")
     setVslText(null)
@@ -219,6 +226,12 @@ export function KioskWorkspace() {
       onSuccess: (res) => {
         const recognized = res.is_recognized !== false && Boolean(res.translation)
         const diag = res.diagnostics
+        const nextOodSuggestions = !recognized
+          ? formatOodSuggestions(diag?.ood_top_matches)
+          : []
+        const nextOodSimilarity = !recognized ? (diag?.ood_similarity ?? null) : null
+        setOodSuggestions(nextOodSuggestions)
+        setOodSimilarity(nextOodSimilarity)
 
         // Nếu đã có ký hiệu đúng trước đó mà lần quay thêm bị OOD/lỗi -> giữ nguyên toàn bộ kết quả cũ
         if (!recognized && capturedClauses.length > 0) {
@@ -271,7 +284,7 @@ export function KioskWorkspace() {
             video_id: file.name,
             sentence_id: "USER_INPUT",
             num_frames: res.extracted_frames.length,
-            fps: 25,
+            fps: 30,
             ground_truth_glosses: res.gloss_sequence,
             ground_truth_translation: res.translation,
             gloss_frame_boundaries: [],
@@ -358,6 +371,8 @@ export function KioskWorkspace() {
           setIsRecognized(true)
           setRecognitionStatus("recognized")
           setFallbackMessage(null)
+          setOodSuggestions([])
+          setOodSimilarity(null)
           setGlosses([glossLabel])
           setTranslation(newText)
           const initialVsl = resolveVslDisplayText({
@@ -471,6 +486,8 @@ export function KioskWorkspace() {
       setIsRecognized(true)
       setRecognitionStatus("recognized")
       setFallbackMessage(null)
+      setOodSuggestions([])
+      setOodSimilarity(null)
       setForceShowFallback(false)
       sessionStorage.removeItem("vsl_active_ticket")
       pushToast(
@@ -653,6 +670,8 @@ export function KioskWorkspace() {
                     isRecognized={isRecognized}
                     recognitionStatus={recognitionStatus}
                     fallbackMessage={fallbackMessage}
+                    oodSuggestions={oodSuggestions}
+                    oodSimilarity={oodSimilarity}
                     onRetryCamera={() => {
                       setForceShowFallback(false)
                       pushToast({
@@ -687,16 +706,51 @@ export function KioskWorkspace() {
                   />
 
                   {appendNotice && (
-                    <div className="flex items-start justify-between gap-2 rounded-xl border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs font-medium text-warning-foreground">
-                      <span>⚠️ {appendNotice}</span>
-                      <button
-                        type="button"
-                        aria-label="Đóng thông báo"
-                        onClick={() => setAppendNotice(null)}
-                        className="cursor-pointer rounded p-0.5 hover:bg-warning/20"
-                      >
-                        <X className="size-3.5" />
-                      </button>
+                    <div className="flex flex-col gap-2 rounded-xl border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs font-medium text-warning-foreground">
+                      <div className="flex items-start justify-between gap-2">
+                        <span>⚠️ {appendNotice}</span>
+                        <button
+                          type="button"
+                          aria-label="Đóng thông báo"
+                          onClick={() => {
+                            setAppendNotice(null)
+                            setOodSuggestions([])
+                            setOodSimilarity(null)
+                          }}
+                          className="cursor-pointer rounded p-0.5 hover:bg-warning/20"
+                        >
+                          <X className="size-3.5" />
+                        </button>
+                      </div>
+                      {oodSuggestions.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 border-t border-warning/30 pt-2">
+                          <span className="text-[11px] font-semibold">
+                            Gợi ý gần nhất (bấm để thêm):
+                          </span>
+                          {oodSuggestions.map((suggestion, idx) => (
+                            <button
+                              key={`${suggestion}-${idx}`}
+                              type="button"
+                              onClick={() => {
+                                syncMergedClauses([
+                                  ...capturedClauses,
+                                  {
+                                    translation: suggestion,
+                                    glosses: ["GỢI-Ý-AI"],
+                                    confidence: oodSimilarity ?? 0.75,
+                                  },
+                                ])
+                                setAppendNotice(null)
+                                setOodSuggestions([])
+                                setOodSimilarity(null)
+                              }}
+                              className="cursor-pointer rounded-md border border-primary/40 bg-background px-2.5 py-1 text-[11px] font-semibold text-foreground transition-colors hover:bg-primary hover:text-primary-foreground"
+                            >
+                              + “{suggestion}”
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
 
