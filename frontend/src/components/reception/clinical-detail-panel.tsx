@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ClipboardList,
   Clock,
+  Copy,
   CreditCard,
   DoorOpen,
   Eye,
@@ -24,6 +25,7 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
+import { useToast } from "@/components/ui/toast"
 import { VslSkeletonPlayer } from "@/components/kiosk/vsl-skeleton-player"
 import {
   usePreviewVsl,
@@ -42,6 +44,63 @@ const DEFAULT_ROOM_OPTIONS = [
   "Phòng Cấp Cứu",
   "Quầy Thu Ngân / BHYT",
 ]
+
+function formatAllergyLabel(status?: string): string {
+  if (status === "confirmed_none") return "Không dị ứng"
+  if (status === "confirmed_yes") return "Có tiền sử dị ứng"
+  return "Chưa xác nhận"
+}
+
+function formatMedicationLabel(status?: string): string {
+  if (status === "confirmed_none") return "Chưa uống thuốc"
+  if (status === "confirmed_active") return "Đang dùng thuốc"
+  return "Chưa rõ"
+}
+
+function buildHisSummaryText(c: QueueCase): string {
+  const f = c.semantic_frame
+  const lines = [
+    `[SignBridge AI • Phiếu #${c.ticket_number}] ${c.patient_name} (${c.created_at})`,
+    `Chuyên khoa gợi ý: ${f.specialty || "Tiếp nhận chung"}`,
+    `Lý do khám: ${f.visit_reason || c.confirmed_text}`,
+    `Triệu chứng: ${f.symptoms && f.symptoms.length > 0 ? f.symptoms.join(", ") : "Chưa ghi nhận cụ thể"}`,
+    `Vị trí: ${f.body_location || "Chưa rõ"}`,
+    `Khởi phát: ${f.onset || "Chưa rõ"} | Mức độ: ${f.severity || "Chưa rõ"}`,
+    `Dị ứng: ${formatAllergyLabel(f.allergy_status)} | Thuốc đang dùng: ${formatMedicationLabel(f.medication_status)}`,
+    `Khai báo người bệnh: "${c.confirmed_text}"`,
+  ]
+  if (f.review_reasons && f.review_reasons.length > 0) {
+    lines.push(`Cần kiểm tra thêm: ${f.review_reasons.join("; ")}`)
+  }
+  return lines.join("\n")
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // Fallback sang execCommand nếu trình duyệt chạy HTTP LAN bị chặn Clipboard API
+    }
+  }
+  if (typeof document === "undefined") return false
+  const textarea = document.createElement("textarea")
+  textarea.value = text
+  textarea.setAttribute("readonly", "")
+  textarea.style.position = "fixed"
+  textarea.style.opacity = "0"
+  document.body.appendChild(textarea)
+  textarea.select()
+  let ok = false
+  try {
+    ok = document.execCommand("copy")
+  } catch {
+    ok = false
+  }
+  document.body.removeChild(textarea)
+  return ok
+}
 
 interface ClinicalDetailPanelProps {
   selectedCase: QueueCase | null
@@ -74,7 +133,10 @@ export function ClinicalDetailPanel({
   onCallPatient,
   onServeCase,
 }: ClinicalDetailPanelProps) {
+  const { pushToast } = useToast()
   const [customReply, setCustomReply] = React.useState("")
+  const [copiedTicket, setCopiedTicket] = React.useState<string | null>(null)
+  const copyTimerRef = React.useRef<number | null>(null)
   const [draftGlosses, setDraftGlosses] = React.useState<string[]>([])
   const [missingTerms, setMissingTerms] = React.useState<string[]>([])
   const [previewMode, setPreviewMode] = React.useState<
@@ -93,6 +155,14 @@ export function ClinicalDetailPanel({
   const synthesizePreviewMutation = useSynthesizeVsl()
   const latestReplyRef = React.useRef("")
   const previewSeqRef = React.useRef(0)
+
+  React.useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+    }
+  }, [])
 
   // Gợi ý tên phòng mặc định theo chuyên khoa hoặc phòng đã gọi gần nhất của ca đang chọn
   React.useEffect(() => {
@@ -232,6 +302,33 @@ export function ClinicalDetailPanel({
     handleConfirmSend(true)
   }
 
+  const handleCopyHisSummary = async () => {
+    const summary = buildHisSummaryText(selectedCase)
+    const ok = await copyTextToClipboard(summary)
+    if (!ok) {
+      pushToast({
+        title: "Không thể tự động copy vào clipboard",
+        description: "Trình duyệt đang chặn quyền clipboard, vui lòng copy thủ công.",
+        tone: "destructive",
+      })
+      return
+    }
+    const ticket = selectedCase.ticket_number
+    setCopiedTicket(ticket)
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedTicket((prev) => (prev === ticket ? null : prev))
+    }, 2200)
+    pushToast({
+      title: `Đã copy tóm tắt phiếu #${ticket}`,
+      description: "Sẵn sàng dán trực tiếp vào ô Bệnh sử / Lý do khám trên hệ thống HIS.",
+      tone: "success",
+    })
+  }
+
+  const isCopiedHis = copiedTicket === selectedCase.ticket_number
   const activeReply = selectedCase.doctor_reply
   const patientAck = activeReply?.patient_ack
 
@@ -248,10 +345,20 @@ export function ClinicalDetailPanel({
             </h2>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Badge variant={isEmergency ? "destructive" : "accent"}>
               {selectedCase.ticket_number}
             </Badge>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void handleCopyHisSummary()}
+              className="gap-1.5"
+            >
+              {isCopiedHis ? <Check className="text-success" /> : <Copy />}
+              {isCopiedHis ? "Đã copy HIS" : "Copy sang HIS"}
+            </Button>
             <Button
               variant="success"
               size="sm"

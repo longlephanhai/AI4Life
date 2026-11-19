@@ -18,7 +18,9 @@ KB_PATH = Path(__file__).resolve().parent / "data" / "triage_kb.json"
 
 
 def _normalize_text(text: str) -> str:
-    cleaned = re.sub(r"[,.?!:;()\[\]\"]+", " ", (text or "").upper())
+    cleaned = re.sub(r"[,.!:()\[\]\"]+", " ", (text or "").upper())
+    cleaned = re.sub(r"\?", " ? ", cleaned)
+    cleaned = re.sub(r"\s*;\s*", " ; ", cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
@@ -29,7 +31,7 @@ def _tokenize_upper(text_upper: str, gloss_sequence: Optional[List[str]] = None)
         if tok and tok not in tokens:
             tokens.append(tok)
     for w in text_upper.split():
-        if w and w not in tokens:
+        if w and w not in {";", "?"} and w not in tokens:
             tokens.append(w)
     return tokens
 
@@ -42,29 +44,64 @@ def _match_trigger(trigger: str, text_upper: str, tokens: List[str]) -> bool:
         return True
     trg_space = trg.replace("-", " ")
     # Khớp ranh giới cụm từ để tránh bắt nhầm tiền tố (VD: "HO" không khớp "KHÓ" hay "CHO")
-    pattern = rf"(?:^|\s){re.escape(trg_space)}(?:$|\s)"
+    pattern = rf"(?:^|[\s;]){re.escape(trg_space)}(?=$|[\s;?])"
     if re.search(pattern, text_upper):
         return True
     if "-" in trg:
-        pattern_dash = rf"(?:^|\s){re.escape(trg)}(?:$|\s)"
+        pattern_dash = rf"(?:^|[\s;]){re.escape(trg)}(?=$|[\s;?])"
         if re.search(pattern_dash, text_upper):
             return True
     return False
 
 
 _NEGATION_PREFIX = r"(?:KHÔNG|CHƯA|HẾT|ĐỠ|KHÔNG\s+BỊ|KHÔNG\s+CÓ|CHƯA\s+TỪNG|KHÔNG\s+CÒN|HẾT\s+HẲN)"
+_VSL_NEGATION_SUFFIX = r"(?:KHÔNG|KHÔNG\s+CÓ|KHÔNG-CÓ|CHƯA|HẾT(?:\s+RỒI)?|HẾT-RỒI|KHÔNG\s+CÒN|KHÔNG-CÒN|ĐỠ(?:\s+RỒI)?)"
+
+
+def _strip_trigger_negations_in_clause(clause: str, trg_variant: str) -> str:
+    """Loại bỏ cụm trigger bị phủ định theo cả trật tự tiếng Việt (tiền vị) và VSL (hậu vị) trong 1 mệnh đề."""
+    prefix_pat = rf"(?:^|\s){_NEGATION_PREFIX}\s+(?:BỊ\s+|CÓ\s+|CẢM\s+THẤY\s+)?{re.escape(trg_variant)}(?=$|\s)"
+    out = re.sub(prefix_pat, " ", clause)
+    # Phủ định đặt cuối câu kiểu VSL (VD: "TÔI THỞ-KHÓ KHÔNG", "NGỰC ĐAU HẾT RỒI"),
+    # bỏ qua nếu mệnh đề là câu hỏi "CÓ ... KHÔNG" (không nhầm "KHÔNG CÓ") hoặc có dấu hiệu hỏi.
+    q_check = re.sub(r"(?:^|\s)KHÔNG\s+CÓ(?=$|\s)", " ", out)
+    is_yes_no_question = bool(
+        re.search(r"(?:^|\s)(?:CÓ|PHẢI|ĐƯỢC|BÁC\s+SĨ\s+HỎI|HỎI\s+TÔI)(?=$|\s)", q_check)
+        or out.rstrip().endswith("?")
+    )
+    if not is_yes_no_question:
+        suffix_pat = (
+            rf"(?:^|\s){re.escape(trg_variant)}"
+            rf"(?:\s+(?:RỒI|NHIỀU|LẮM))?\s+{_VSL_NEGATION_SUFFIX}(?=$|\s)"
+        )
+        out = re.sub(suffix_pat, " ", out)
+    return re.sub(r"\s+", " ", out).strip()
 
 
 def _match_non_negated_trigger(trigger: str, text_upper: str, tokens: List[str]) -> bool:
-    """Khớp trigger nhưng bỏ qua nếu ngay trước cụm từ đó là từ phủ định (VD: 'không khó thở', 'hết đau ngực')."""
+    """Khớp trigger nhưng bỏ qua nếu bị phủ định trước (tiếng Việt) hoặc sau (VSL) trong cùng mệnh đề."""
     if not _match_trigger(trigger, text_upper, tokens):
         return False
-    trg_space = trigger.upper().strip().replace("-", " ")
-    neg_pattern = rf"(?:^|\s){_NEGATION_PREFIX}\s+(?:BỊ\s+|CÓ\s+|CẢM\s+THẤY\s+)?{re.escape(trg_space)}(?:$|\s)"
-    stripped = re.sub(neg_pattern, " ", text_upper)
-    stripped = re.sub(r"\s+", " ", stripped).strip()
-    if stripped != text_upper:
-        filtered_tokens = [t for t in tokens if t != trigger.upper().strip()]
+
+    trg_raw = trigger.upper().strip()
+    trg_space = trg_raw.replace("-", " ")
+    variants = [trg_space] if trg_space == trg_raw else [trg_space, trg_raw]
+
+    clauses = [c.strip() for c in text_upper.split(";") if c.strip()] or [text_upper]
+    stripped_clauses: List[str] = []
+    changed = False
+    for clause in clauses:
+        new_clause = clause
+        for v in variants:
+            new_clause = _strip_trigger_negations_in_clause(new_clause, v)
+        if new_clause != clause:
+            changed = True
+        if new_clause:
+            stripped_clauses.append(new_clause)
+
+    if changed:
+        stripped = " ; ".join(stripped_clauses)
+        filtered_tokens = [t for t in tokens if t != trg_raw]
         return _match_trigger(trigger, stripped, filtered_tokens)
     return True
 
@@ -107,18 +144,26 @@ class TriageKnowledgeBase:
                 txt = (msg.get("text") or "").strip()
                 if txt and txt not in patient_texts:
                     patient_texts.append(txt)
-                for g in msg.get("gloss_sequence") or []:
-                    gu = g.upper().strip()
-                    if gu and gu not in merged_glosses:
-                        merged_glosses.append(gu)
+                msg_glosses = [g.upper().strip() for g in (msg.get("gloss_sequence") or []) if g and g.strip()]
+                if msg_glosses:
+                    gloss_clause = " ".join(msg_glosses)
+                    if gloss_clause not in patient_texts:
+                        patient_texts.append(gloss_clause)
+                    for gu in msg_glosses:
+                        if gu not in merged_glosses:
+                            merged_glosses.append(gu)
 
         latest_raw = (translation or "").strip() or " ".join(gloss_sequence or []).strip()
         if latest_raw and latest_raw not in patient_texts:
             patient_texts.append(latest_raw)
-        for g in gloss_sequence or []:
-            gu = g.upper().strip()
-            if gu and gu not in merged_glosses:
-                merged_glosses.append(gu)
+        cur_glosses = [g.upper().strip() for g in (gloss_sequence or []) if g and g.strip()]
+        if cur_glosses:
+            gloss_clause = " ".join(cur_glosses)
+            if gloss_clause not in patient_texts:
+                patient_texts.append(gloss_clause)
+            for gu in cur_glosses:
+                if gu not in merged_glosses:
+                    merged_glosses.append(gu)
 
         combined_raw = " ; ".join(patient_texts) if patient_texts else latest_raw
         combined_upper = _normalize_text(combined_raw)
@@ -156,10 +201,46 @@ class TriageKnowledgeBase:
                 slots["allergy_status"] = rule.get("status", "confirmed")
                 break
 
+        # Bắt phủ định/khẳng định đặt cuối câu theo trật tự VSL (VD: "DỊ-ỨNG KHÔNG", "THUỐC UỐNG CHƯA")
+        clauses = [c.strip() for c in text_upper.split(";") if c.strip()] or [text_upper]
+        if slots["allergy_status"] == "not_confirmed":
+            for clause in clauses:
+                if clause.endswith("?") or re.search(r"\b(?:PHẢI|ĐƯỢC|BÁC\s+SĨ\s+HỎI)\b", clause):
+                    continue
+                if re.search(
+                    r"\b(?:DỊ\s+ỨNG(?:\s+THUỐC)?|DỊ-ỨNG)(?:\s+THUỐC)?\s+(?:KHÔNG|CHƯA|KHÔNG\s+CÓ|KHÔNG-CÓ)\b",
+                    clause,
+                ) and not re.search(r"\bCÓ\s+(?:BỊ\s+)?(?:DỊ\s+ỨNG|DỊ-ỨNG)\b", clause):
+                    slots["allergy_status"] = "confirmed_none"
+                    break
+                if re.search(
+                    r"\b(?:DỊ\s+ỨNG(?:\s+THUỐC)?|DỊ-ỨNG)(?:\s+THUỐC)?\s+(?:CÓ|BỆNH|BỊ|NHIỀU|RỒI)\b",
+                    clause,
+                ):
+                    slots["allergy_status"] = "confirmed_yes"
+                    break
+
         for rule in self.slot_patterns.get("medication", []):
             if any(_match_trigger(t, text_upper, tokens) for t in rule.get("triggers", [])):
                 slots["medication_status"] = rule.get("status", "confirmed")
                 break
+
+        if slots["medication_status"] == "unknown":
+            for clause in clauses:
+                if clause.endswith("?") or re.search(r"\b(?:PHẢI|ĐƯỢC|BÁC\s+SĨ\s+HỎI)\b", clause):
+                    continue
+                if re.search(
+                    r"\b(?:THUỐC(?:\s+(?:UỐNG|BÔI|DÙNG))?|THUỐC-UỐNG)\s+(?:GÌ\s+)?(?:CHƯA|KHÔNG|KHÔNG\s+CÓ|KHÔNG-CÓ)\b",
+                    clause,
+                ):
+                    slots["medication_status"] = "confirmed_none"
+                    break
+                if re.search(
+                    r"\b(?:THUỐC(?:\s+(?:UỐNG|BÔI|DÙNG))?|THUỐC-UỐNG)\s+(?:RỒI|ĐANG|MỖI-NGÀY|HÀNG\s+NGÀY|CÓ)\b",
+                    clause,
+                ):
+                    slots["medication_status"] = "confirmed_active"
+                    break
 
         return slots
 
@@ -173,17 +254,26 @@ class TriageKnowledgeBase:
         Truy xuất Top-K node tri thức khớp nhất từ triage_kb.json.
         Dùng chung cho cả tầng Offline hiện tại và tầng RAG Context ở bước sau.
         """
-        # Loại bỏ các cụm phủ định khi trả lời câu hỏi sàng lọc (VD: "không dị ứng")
+        # Loại bỏ các cụm phủ định khi trả lời câu hỏi sàng lọc (cả tiền vị tiếng Việt lẫn hậu vị VSL)
         # để tránh kéo nhầm sang node Da liễu khi bệnh nhân đang trả lời về dị ứng thuốc.
         retrieval_text = re.sub(
             r"\b(?:KHÔNG|CHƯA|CHƯA TỪNG)\s+(?:BỊ\s+|CÓ\s+)?(?:DỊ\s+ỨNG(?:\s+THUỐC)?|DỊ-ỨNG)\b",
             " ",
             text_upper,
         )
-        retrieval_text = re.sub(r"\s+", " ", retrieval_text).strip()
+        retrieval_clauses = []
+        for clause in [c.strip() for c in retrieval_text.split(";") if c.strip()]:
+            if not clause.endswith("?") and not re.search(r"\bCÓ\s+(?:BỊ\s+)?(?:DỊ\s+ỨNG|DỊ-ỨNG)\b", clause):
+                clause = re.sub(
+                    r"\b(?:DỊ\s+ỨNG(?:\s+THUỐC)?|DỊ-ỨNG)(?:\s+THUỐC)?\s+(?:KHÔNG|CHƯA|KHÔNG\s+CÓ|KHÔNG-CÓ)\b",
+                    " ",
+                    clause,
+                )
+            retrieval_clauses.append(re.sub(r"\s+", " ", clause).strip())
+        retrieval_text = " ; ".join(c for c in retrieval_clauses if c)
         retrieval_tokens = [
             t for t in tokens
-            if not (t == "DỊ-ỨNG" and retrieval_text != text_upper and "DỊ ỨNG" not in retrieval_text)
+            if not (t == "DỊ-ỨNG" and retrieval_text != text_upper and "DỊ ỨNG" not in retrieval_text and "DỊ-ỨNG" not in retrieval_text)
         ]
 
         scored: List[Tuple[float, int, Dict[str, Any], List[str]]] = []
