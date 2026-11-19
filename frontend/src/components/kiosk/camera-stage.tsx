@@ -122,7 +122,8 @@ export function CameraStage({
   const [isRecording, setIsRecording] = React.useState(false)
   const [recordDuration, setRecordDuration] = React.useState(0)
   const [darkSkeletonMode, setDarkSkeletonMode] = React.useState(false)
-  const [cameraRatio, setCameraRatio] = React.useState<"16:9" | "4:3">("16:9")
+  const [cameraRatio, setCameraRatio] = React.useState<"16:9" | "4:3">("4:3")
+  const [compactCameraView, setCompactCameraView] = React.useState(false)
   const [mirrorPreview, setMirrorPreview] = React.useState(false)
   const [framingHint, setFramingHint] = React.useState<{
     status: "ok" | "too_close" | "too_low" | "no_hands" | "no_person"
@@ -657,13 +658,40 @@ export function CameraStage({
 
       const constraints: MediaTrackConstraints =
         ratio === "4:3"
-          ? { width: { ideal: 960 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }
-          : { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }
+          ? {
+              width: { ideal: 1280 },
+              height: { ideal: 960 },
+              aspectRatio: { ideal: 4 / 3 },
+              frameRate: { ideal: 30 },
+            }
+          : {
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+              aspectRatio: { ideal: 16 / 9 },
+              frameRate: { ideal: 30 },
+            }
 
       const stream = await navigator.mediaDevices.getUserMedia({
         video: constraints,
         audio: false,
       })
+
+      // Đưa zoom phần cứng/driver (nếu webcam hỗ trợ) về mức nhỏ nhất (góc rộng nhất)
+      const [videoTrack] = stream.getVideoTracks()
+      if (videoTrack && typeof videoTrack.getCapabilities === "function") {
+        try {
+          const caps = videoTrack.getCapabilities() as MediaTrackCapabilities & {
+            zoom?: { min?: number; max?: number }
+          }
+          if (caps.zoom && typeof caps.zoom.min === "number") {
+            await videoTrack.applyConstraints({
+              advanced: [{ zoom: caps.zoom.min } as MediaTrackConstraintSet],
+            })
+          }
+        } catch {
+          // Bỏ qua nếu driver webcam không hỗ trợ chỉnh zoom qua Constraints API
+        }
+      }
 
       if (videoRef.current) {
         videoRef.current.srcObject = stream
@@ -793,6 +821,15 @@ export function CameraStage({
               </Button>
               <Button
                 size="sm"
+                variant={compactCameraView ? "default" : "outline"}
+                onClick={() => setCompactCameraView((v) => !v)}
+                className="h-7 px-2.5 text-xs"
+                title="Thu gọn khung hiển thị để đứng lùi xa hơn mà vẫn thấy nút bấm"
+              >
+                {compactCameraView ? "Phóng vừa khung" : "Thu gọn khung"}
+              </Button>
+              <Button
+                size="sm"
                 variant={mirrorPreview ? "default" : "outline"}
                 onClick={() => setMirrorPreview((v) => !v)}
                 className="h-7 px-2.5 text-xs"
@@ -828,9 +865,13 @@ export function CameraStage({
       </div>
 
       <div
-        className={`relative w-full overflow-hidden rounded-xl border bg-[#121620] ${
-          isCameraOn && cameraRatio === "4:3" ? "aspect-[4/3]" : "aspect-video"
-        }`}
+        className={`relative mx-auto w-full overflow-hidden rounded-xl border bg-[#121620] transition-[max-width] duration-200 ${
+          compactCameraView
+            ? "max-w-[480px]"
+            : isCameraOn && cameraRatio === "4:3"
+              ? "max-w-[640px]"
+              : ""
+        } ${isCameraOn && cameraRatio === "4:3" ? "aspect-[4/3]" : "aspect-video"}`}
       >
         <video
           ref={videoRef}

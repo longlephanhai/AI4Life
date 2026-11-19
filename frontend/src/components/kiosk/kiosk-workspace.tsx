@@ -68,6 +68,7 @@ export function KioskWorkspace() {
     CapturedVslClause[]
   >([])
   const [isAppendingClause, setIsAppendingClause] = React.useState(false)
+  const [appendNotice, setAppendNotice] = React.useState<string | null>(null)
 
   // Người dùng chủ động mở bảng chạm trực quan Zero-Typing (khi không thuộc ký hiệu hoặc muốn chọn lại)
   const [forceShowFallback, setForceShowFallback] = React.useState(false)
@@ -216,7 +217,25 @@ export function KioskWorkspace() {
 
     recognizeMutation.mutate(file, {
       onSuccess: (res) => {
-        const recognized = res.is_recognized !== false
+        const recognized = res.is_recognized !== false && Boolean(res.translation)
+        const diag = res.diagnostics
+
+        // Nếu đã có ký hiệu đúng trước đó mà lần quay thêm bị OOD/lỗi -> giữ nguyên toàn bộ kết quả cũ
+        if (!recognized && capturedClauses.length > 0) {
+          setAppendNotice(
+            `${res.fallback_message || "Chưa nhận diện rõ ký hiệu vừa quay thêm."} Các ký hiệu đúng trước đó vẫn được giữ nguyên.`,
+          )
+          pushToast({
+            title: "Chưa nhận diện rõ ký hiệu vừa quay thêm",
+            description: diag
+              ? `Thu nhận ${diag.num_frames} frames (${diag.duration_seconds}s, tay: ${diag.hand_ratio}%). Các câu trước đó vẫn được giữ nguyên.`
+              : "Các câu đúng trước đó vẫn được giữ nguyên để bạn quay lại hoặc bấm gửi.",
+            tone: "destructive",
+          })
+          return
+        }
+
+        setAppendNotice(null)
         setIsRecognized(recognized)
         setRecognitionStatus(
           res.recognition_status ?? (recognized ? "recognized" : "low_confidence"),
@@ -230,15 +249,11 @@ export function KioskWorkspace() {
           syncMergedClauses([...capturedClauses, ...nextItems])
         } else {
           setIsAppendingClause(false)
-          if (recognized && nextItems.length > 0) {
-            setCapturedClauses(nextItems)
-          } else if (!isAppendingClause) {
-            setCapturedClauses([])
-          }
+          setCapturedClauses(recognized && nextItems.length > 0 ? nextItems : [])
           setGlosses(res.gloss_sequence)
           setTranslation(res.translation)
           setVslText(
-            res.is_recognized !== false
+            recognized
               ? (res.vsl_text ??
                 resolveVslDisplayText({
                   glosses: res.gloss_sequence,
@@ -267,16 +282,14 @@ export function KioskWorkspace() {
 
         if (recognized) {
           setForceShowFallback(false)
-          const diag = res.diagnostics
           pushToast({
             title: "Phương thức 1: Nhận diện thành công",
             description: `Câu dịch: "${res.translation}" (${(res.confidence * 100).toFixed(0)}%)${diag ? ` • Bắt dính 2 tay: ${diag.hand_ratio}%` : ""}`,
             tone: "success",
           })
         } else {
-          // Khi nhận diện thất bại ➔ Tự động mở 5 phương án dự phòng
+          // Khi nhận diện thất bại (và chưa có câu đúng nào) ➔ Tự động mở 5 phương án dự phòng
           setForceShowFallback(true)
-          const diag = res.diagnostics
           pushToast({
             title: "Phương thức 1 chưa nhận diện được",
             description: diag
@@ -287,6 +300,17 @@ export function KioskWorkspace() {
         }
       },
       onError: () => {
+        if (capturedClauses.length > 0) {
+          setAppendNotice(
+            "Không thể phân tích video vừa quay thêm — các ký hiệu đúng trước đó vẫn được giữ nguyên.",
+          )
+          pushToast({
+            title: "Không thể phân tích video vừa quay thêm",
+            description: "Các ký hiệu đúng trước đó vẫn được giữ nguyên.",
+            tone: "destructive",
+          })
+          return
+        }
         setForceShowFallback(true)
         pushToast({
           title: "Không thể phân tích video",
@@ -443,6 +467,7 @@ export function KioskWorkspace() {
       setFrame(null)
       setCapturedClauses([])
       setIsAppendingClause(false)
+      setAppendNotice(null)
       setIsRecognized(true)
       setRecognitionStatus("recognized")
       setFallbackMessage(null)
@@ -660,6 +685,20 @@ export function KioskWorkspace() {
                     recognitionStatus={recognitionStatus}
                     fallbackMessage={fallbackMessage}
                   />
+
+                  {appendNotice && (
+                    <div className="flex items-start justify-between gap-2 rounded-xl border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs font-medium text-warning-foreground">
+                      <span>⚠️ {appendNotice}</span>
+                      <button
+                        type="button"
+                        aria-label="Đóng thông báo"
+                        onClick={() => setAppendNotice(null)}
+                        className="cursor-pointer rounded p-0.5 hover:bg-warning/20"
+                      >
+                        <X className="size-3.5" />
+                      </button>
+                    </div>
+                  )}
 
                   {capturedClauses.length > 0 && isRecognized && (
                     <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-muted/30 px-3.5 py-2.5">

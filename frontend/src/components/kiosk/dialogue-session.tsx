@@ -308,11 +308,9 @@ export function DialogueSession({
       return
     }
 
-    if (isAppendingVslClause && vslClauses.length > 0) {
-      setIsAppendingVslClause(false)
+    if (vslClauses.length > 0) {
       setVslAppendNotice(
-        res.fallback_message ||
-          "Chưa nhận diện rõ ý vừa quay thêm — các ý trước đó vẫn được giữ nguyên.",
+        `${res.fallback_message || "Chưa nhận diện rõ ý vừa quay thêm."} Các ký hiệu đúng trước đó vẫn được giữ nguyên.`,
       )
       return
     }

@@ -421,11 +421,16 @@ class VSLInferenceEngine:
 
         if ood_info is not None:
             in_top_bank = bool(hyp_norm and hyp_norm in ood_info["top_candidates"])
+            is_top1_match = bool(hyp_norm and ood_matches and hyp_norm == ood_matches[0])
             logger.info(
                 f"[AI Engine] OOD check: ood_sim={ood_sim:.3f}, avg_prob={avg_prob:.3f}, "
-                f"in_top5={in_top_bank}, hyp='{hyp_norm}', top1='{ood_matches[0] if ood_matches else ''}'"
+                f"in_top5={in_top_bank}, top1_match={is_top1_match}, hyp='{hyp_norm}', top1='{ood_matches[0] if ood_matches else ''}'"
             )
-            if ood_sim < 0.64 or (ood_sim < 0.70 and not in_top_bank):
+            if (
+                ood_sim < 0.74
+                or (ood_sim < 0.86 and not in_top_bank)
+                or (ood_sim < 0.78 and not is_top1_match)
+            ):
                 conf = round(min(avg_prob, ood_sim * 0.8), 3)
                 return {
                     "is_recognized": False,
