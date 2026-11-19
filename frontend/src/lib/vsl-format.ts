@@ -145,6 +145,50 @@ export interface CapturedVslClause {
   vslText?: string | null
 }
 
+/** Tách kết quả nhận diện (kể cả khi 1 video chứa nhiều câu) thành từng mệnh đề có thể xóa riêng lẻ. */
+export function extractClausesFromRecognition(res: {
+  translation: string
+  gloss_sequence: string[]
+  confidence: number
+  vsl_text?: string | null
+  diagnostics?: {
+    clauses?: string[] | null
+    clause_items?: { translation: string; gloss_sequence: string[]; confidence: number }[] | null
+  }
+}): CapturedVslClause[] {
+  const clauseItems = res.diagnostics?.clause_items
+  if (clauseItems && clauseItems.length > 1) {
+    return clauseItems
+      .filter((item) => Boolean(item.translation?.trim()))
+      .map((item) => ({
+        translation: item.translation,
+        glosses: item.gloss_sequence ?? [],
+        confidence: item.confidence ?? res.confidence,
+      }))
+  }
+
+  const clauses = res.diagnostics?.clauses
+  if (clauses && clauses.length > 1) {
+    return clauses
+      .filter((c) => Boolean(c?.trim()))
+      .map((c) => ({
+        translation: c,
+        glosses: [],
+        confidence: res.confidence,
+      }))
+  }
+
+  if (!res.translation?.trim()) return []
+  return [
+    {
+      translation: res.translation,
+      glosses: res.gloss_sequence ?? [],
+      confidence: res.confidence,
+      vslText: res.vsl_text,
+    },
+  ]
+}
+
 /** Gộp nhiều lượt quay VSL rời rạc thành một câu tiếng Việt + chuỗi gloss + dòng VSL thống nhất. */
 export function mergeCapturedClauses(clauses: CapturedVslClause[]): {
   mergedText: string

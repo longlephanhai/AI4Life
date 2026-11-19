@@ -23,6 +23,7 @@ import {
   Stethoscope,
   ThumbsUp,
   Ticket,
+  Trash2,
   UserCheck,
   X,
 } from "lucide-react"
@@ -46,6 +47,7 @@ import type {
   VslSynthesizeResponse,
 } from "@/lib/types"
 import {
+  extractClausesFromRecognition,
   formatGlossTokenReadable,
   formatVslChunksReadable,
   mergeCapturedClauses,
@@ -294,18 +296,13 @@ export function DialogueSession({
     const recognized = res.is_recognized !== false && Boolean(res.translation)
 
     if (recognized) {
-      const newClause: CapturedVslClause = {
-        translation: res.translation,
-        glosses: res.gloss_sequence,
-        confidence: res.confidence,
-        vslText: res.vsl_text,
-      }
+      const nextItems = extractClausesFromRecognition(res)
       if (isAppendingVslClause && vslClauses.length > 0) {
         setIsAppendingVslClause(false)
-        syncMergedVslClauses([...vslClauses, newClause], res)
+        syncMergedVslClauses([...vslClauses, ...nextItems], res)
       } else {
         setIsAppendingVslClause(false)
-        setVslClauses([newClause])
+        setVslClauses(nextItems)
         setVslDraft(res)
       }
       return
@@ -880,10 +877,12 @@ export function DialogueSession({
               </div>
             )}
 
-            {vslClauses.length > 1 && (
+            {vslClauses.length > 0 && vslDraft?.is_recognized !== false && (
               <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-background/80 px-3 py-2">
                 <span className="text-xs font-semibold text-muted-foreground">
-                  Các ý đã ghép ({vslClauses.length}):
+                  {vslClauses.length > 1
+                    ? `Các câu đã nhận diện (${vslClauses.length}) — bấm × để xóa câu không đúng:`
+                    : "Câu đã nhận diện — bấm × để xóa nếu chưa đúng ý:"}
                 </span>
                 {vslClauses.map((clause, idx) => (
                   <Badge
@@ -894,7 +893,8 @@ export function DialogueSession({
                     <span>{clause.translation}</span>
                     <button
                       type="button"
-                      aria-label={`Xóa ý ${idx + 1}`}
+                      aria-label={`Xóa câu "${clause.translation}"`}
+                      title="Xóa câu này"
                       onClick={() =>
                         syncMergedVslClauses(
                           vslClauses.filter((_, i) => i !== idx),
@@ -902,7 +902,7 @@ export function DialogueSession({
                       }
                       className="cursor-pointer rounded-full p-0.5 hover:bg-destructive/20 hover:text-destructive"
                     >
-                      <X className="size-3" />
+                      <X className="size-3.5" />
                     </button>
                   </Badge>
                 ))}
@@ -939,6 +939,21 @@ export function DialogueSession({
                 </div>
                 {vslDraft.is_recognized !== false && vslDraft.translation && (
                   <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={isSendingMessage || isAnalyzingVideo}
+                      onClick={() => {
+                        setVslDraft(null)
+                        setVslClauses([])
+                        setIsAppendingVslClause(false)
+                        setVslAppendNotice(null)
+                      }}
+                      className="gap-1.5 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    >
+                      <Trash2 className="size-4" />
+                      Xóa hết
+                    </Button>
                     <Button
                       type="button"
                       variant={isAppendingVslClause ? "default" : "secondary"}

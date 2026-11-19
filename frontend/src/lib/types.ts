@@ -35,6 +35,12 @@ export type RecognitionStatus =
   | "no_movement"
   | "invalid_video"
 
+export interface ClauseRecognitionItem {
+  translation: string
+  gloss_sequence: string[]
+  confidence: number
+}
+
 export interface MotionDiagnostics {
   num_frames: number
   duration_seconds: number
@@ -43,6 +49,7 @@ export interface MotionDiagnostics {
   has_left_hand: boolean
   has_right_hand: boolean
   clauses?: string[] | null
+  clause_items?: ClauseRecognitionItem[] | null
 }
 
 export interface RecognizeResponse {

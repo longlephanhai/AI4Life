@@ -10,6 +10,7 @@ import { RecognitionPanel } from "@/components/kiosk/recognition-panel"
 import { useToast } from "@/components/ui/toast"
 import { api } from "@/lib/api"
 import {
+  extractClausesFromRecognition,
   mergeCapturedClauses,
   resolveVslDisplayText,
   type CapturedVslClause,
@@ -222,20 +223,15 @@ export function KioskWorkspace() {
         )
         setFallbackMessage(res.fallback_message ?? null)
 
-        const newClause = {
-          translation: res.translation,
-          glosses: res.gloss_sequence,
-          confidence: res.confidence,
-          vslText: res.vsl_text,
-        }
+        const nextItems = recognized ? extractClausesFromRecognition(res) : []
 
         if (recognized && isAppendingClause && capturedClauses.length > 0) {
           setIsAppendingClause(false)
-          syncMergedClauses([...capturedClauses, newClause])
+          syncMergedClauses([...capturedClauses, ...nextItems])
         } else {
           setIsAppendingClause(false)
-          if (recognized && res.translation) {
-            setCapturedClauses([newClause])
+          if (recognized && nextItems.length > 0) {
+            setCapturedClauses(nextItems)
           } else if (!isAppendingClause) {
             setCapturedClauses([])
           }
@@ -665,10 +661,12 @@ export function KioskWorkspace() {
                     fallbackMessage={fallbackMessage}
                   />
 
-                  {capturedClauses.length > 1 && (
+                  {capturedClauses.length > 0 && isRecognized && (
                     <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-muted/30 px-3.5 py-2.5">
                       <span className="text-xs font-semibold text-muted-foreground">
-                        Các ý đã ghép ({capturedClauses.length}):
+                        {capturedClauses.length > 1
+                          ? `Các câu đã nhận diện (${capturedClauses.length}) — bấm × để xóa câu không đúng:`
+                          : "Câu đã nhận diện — bấm × để xóa nếu chưa đúng ý:"}
                       </span>
                       {capturedClauses.map((clause, idx) => (
                         <Badge
@@ -679,7 +677,8 @@ export function KioskWorkspace() {
                           <span>{clause.translation}</span>
                           <button
                             type="button"
-                            aria-label={`Xóa ý ${idx + 1}`}
+                            aria-label={`Xóa câu "${clause.translation}"`}
+                            title="Xóa câu này"
                             onClick={() =>
                               syncMergedClauses(
                                 capturedClauses.filter((_, i) => i !== idx),
@@ -687,7 +686,7 @@ export function KioskWorkspace() {
                             }
                             className="cursor-pointer rounded-full p-0.5 hover:bg-destructive/20 hover:text-destructive"
                           >
-                            <X className="size-3" />
+                            <X className="size-3.5" />
                           </button>
                         </Badge>
                       ))}

@@ -6,7 +6,9 @@ import {
   CircleDot,
   Eye,
   FlaskConical,
+  FlipHorizontal2,
   Loader2,
+  Maximize2,
   Pause,
   Play,
   RotateCcw,
@@ -112,12 +114,20 @@ export function CameraStage({
   const chunksRef = React.useRef<Blob[]>([])
   const timerRef = React.useRef<number | null>(null)
   const darkSkeletonRef = React.useRef<boolean>(false)
+  const lastFramingStatusRef = React.useRef<string>("no_person")
+  const lastTrackedPtsRef = React.useRef<number>(-1)
 
   const [isCameraOn, setIsCameraOn] = React.useState(false)
   const [cameraError, setCameraError] = React.useState<string | null>(null)
   const [isRecording, setIsRecording] = React.useState(false)
   const [recordDuration, setRecordDuration] = React.useState(0)
   const [darkSkeletonMode, setDarkSkeletonMode] = React.useState(false)
+  const [cameraRatio, setCameraRatio] = React.useState<"16:9" | "4:3">("16:9")
+  const [mirrorPreview, setMirrorPreview] = React.useState(false)
+  const [framingHint, setFramingHint] = React.useState<{
+    status: "ok" | "too_close" | "too_low" | "no_hands" | "no_person"
+    message: string
+  }>({ status: "no_person", message: "Đưa cơ thể vào giữa khung hình" })
   const [isTrackerReady, setIsTrackerReady] = React.useState(false)
   const [trackerError, setTrackerError] = React.useState<string | null>(null)
   const [trackedStats, setTrackedStats] = React.useState({
@@ -455,18 +465,50 @@ export function CameraStage({
     const hasR = Boolean(results.rightHandLandmarks)
     const pts = (hasPose ? 25 : 0) + (hasFace ? 70 : 0) + (hasL ? 21 : 0) + (hasR ? 21 : 0)
 
-    setTrackedStats({
-      pose: hasPose,
-      face: hasFace,
-      leftHand: hasL,
-      rightHand: hasR,
-      totalPoints: pts,
-    })
+    const ls = results.poseLandmarks?.[11]
+    const rs = results.poseLandmarks?.[12]
+    let nextStatus: "ok" | "too_close" | "too_low" | "no_hands" | "no_person" = "no_person"
+    let nextMessage = "Đưa đầu và hai vai vào khung hình"
+    if (ls && rs) {
+      const shoulderWidth = Math.hypot(ls.x - rs.x, ls.y - rs.y)
+      const shoulderY = (ls.y + rs.y) / 2
+      if (shoulderWidth > 0.36) {
+        nextStatus = "too_close"
+        nextMessage = "Hơi gần camera — lùi nhẹ để thấy rõ ngực và hai tay"
+      } else if (shoulderY > 0.64) {
+        nextStatus = "too_low"
+        nextMessage = "Camera hơi cao — chỉnh chếch xuống hoặc ngồi cao hơn để không mất tay dưới"
+      } else if (!hasL && !hasR) {
+        nextStatus = "no_hands"
+        nextMessage = "Đưa tay vào trước ngực trong khung hình để sẵn sàng ký hiệu"
+      } else {
+        nextStatus = "ok"
+        nextMessage = "Khung hình chuẩn — sẵn sàng ghi hình"
+      }
+    }
+
+    if (lastFramingStatusRef.current !== nextStatus) {
+      lastFramingStatusRef.current = nextStatus
+      setFramingHint({ status: nextStatus, message: nextMessage })
+    }
+
+    if (lastTrackedPtsRef.current !== pts) {
+      lastTrackedPtsRef.current = pts
+      setTrackedStats({
+        pose: hasPose,
+        face: hasFace,
+        leftHand: hasL,
+        rightHand: hasR,
+        totalPoints: pts,
+      })
+    }
   }, [])
 
   // Chạy vòng lặp MediaPipe Holistic (từ assets local /mediapipe/holistic/) khi Camera bật
   React.useEffect(() => {
     if (!isCameraOn) {
+      lastFramingStatusRef.current = "no_person"
+      lastTrackedPtsRef.current = -1
       setIsTrackerReady(false)
       setTrackerError(null)
       setTrackedStats({ pose: false, face: false, leftHand: false, rightHand: false, totalPoints: 0 })
@@ -608,6 +650,28 @@ export function CameraStage({
     }
   }, [stopCamera])
 
+  const startCameraStream = React.useCallback(
+    async (ratio: "16:9" | "4:3") => {
+      const oldStream = videoRef.current?.srcObject as MediaStream | null
+      oldStream?.getTracks().forEach((track) => track.stop())
+
+      const constraints: MediaTrackConstraints =
+        ratio === "4:3"
+          ? { width: { ideal: 960 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }
+          : { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: constraints,
+        audio: false,
+      })
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream
+      }
+    },
+    [],
+  )
+
   const handleToggleCamera = async () => {
     setCameraError(null)
     if (isCameraOn) {
@@ -615,13 +679,7 @@ export function CameraStage({
       return
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
-        audio: false,
-      })
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream
-      }
+      await startCameraStream(cameraRatio)
       setIsCameraOn(true)
       onCameraActivated()
     } catch {
@@ -629,6 +687,17 @@ export function CameraStage({
         "Thiết bị chưa kết nối webcam. Bạn có thể xem động tác mẫu (.npy) hoặc tải video MP4.",
       )
       onCameraActivated()
+    }
+  }
+
+  const handleToggleCameraRatio = async () => {
+    const nextRatio = cameraRatio === "16:9" ? "4:3" : "16:9"
+    setCameraRatio(nextRatio)
+    if (!isCameraOn || isRecording) return
+    try {
+      await startCameraStream(nextRatio)
+    } catch {
+      // Giữ nguyên stream hiện tại nếu không đổi được tỷ lệ
     }
   }
 
@@ -706,17 +775,42 @@ export function CameraStage({
           <h2 className="text-lg font-semibold">Khung Thu Nhận & Mô Phỏng Ký Hiệu</h2>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {isCameraOn && (
-            <Button
-              size="sm"
-              variant={darkSkeletonMode ? "default" : "outline"}
-              onClick={() => setDarkSkeletonMode((v) => !v)}
-              className="h-7 px-2.5 text-xs"
-            >
-              {darkSkeletonMode ? <Eye className="size-3.5" /> : <Sparkles className="size-3.5" />}
-              {darkSkeletonMode ? "Hiện Camera thật" : "Nền tối Skeleton"}
-            </Button>
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isRecording}
+                onClick={() => {
+                  void handleToggleCameraRatio()
+                }}
+                className="h-7 px-2.5 text-xs"
+                title="Đổi khung hình 16:9 (rộng) hoặc 4:3 (cao hơn theo chiều dọc)"
+              >
+                <Maximize2 className="size-3.5" />
+                {cameraRatio === "16:9" ? "Khung 16:9" : "Khung 4:3"}
+              </Button>
+              <Button
+                size="sm"
+                variant={mirrorPreview ? "default" : "outline"}
+                onClick={() => setMirrorPreview((v) => !v)}
+                className="h-7 px-2.5 text-xs"
+                title="Chỉ lật gương hiển thị xem trước (không ảnh hưởng dữ liệu gửi AI)"
+              >
+                <FlipHorizontal2 className="size-3.5" />
+                Soi gương
+              </Button>
+              <Button
+                size="sm"
+                variant={darkSkeletonMode ? "default" : "outline"}
+                onClick={() => setDarkSkeletonMode((v) => !v)}
+                className="h-7 px-2.5 text-xs"
+              >
+                {darkSkeletonMode ? <Eye className="size-3.5" /> : <Sparkles className="size-3.5" />}
+                {darkSkeletonMode ? "Hiện Camera thật" : "Nền tối Skeleton"}
+              </Button>
+            </>
           )}
 
           <Badge variant={isRecording ? "destructive" : isCameraOn || isAnalyzing ? "accent" : "secondary"}>
@@ -733,13 +827,21 @@ export function CameraStage({
         </div>
       </div>
 
-      <div className="relative aspect-video w-full overflow-hidden rounded-xl border bg-[#121620]">
+      <div
+        className={`relative w-full overflow-hidden rounded-xl border bg-[#121620] ${
+          isCameraOn && cameraRatio === "4:3" ? "aspect-[4/3]" : "aspect-video"
+        }`}
+      >
         <video
           ref={videoRef}
           autoPlay
           playsInline
           muted
-          className={isCameraOn ? "size-full object-cover" : "hidden"}
+          className={
+            isCameraOn
+              ? `size-full object-contain ${mirrorPreview ? "-scale-x-100" : ""}`
+              : "hidden"
+          }
         />
 
         {/* Canvas vẽ trực tiếp 137 điểm Khung xương MediaPipe Holistic từ Webcam */}
@@ -747,7 +849,9 @@ export function CameraStage({
           ref={canvasRef}
           className={
             isCameraOn
-              ? "pointer-events-none absolute inset-0 size-full object-cover"
+              ? `pointer-events-none absolute inset-0 size-full object-contain ${
+                  mirrorPreview ? "-scale-x-100" : ""
+                }`
               : "hidden"
           }
         />
@@ -846,15 +950,29 @@ export function CameraStage({
 
         {isCameraOn && (
           <>
-            {/* Khung dẫn hướng 1:1 khớp với vùng _crop_center_square trên backend */}
-            <div className="pointer-events-none absolute inset-0 flex items-stretch justify-center">
-              <div className="flex-1 bg-slate-950/45" />
-              <div className="relative aspect-square h-full border-2 border-dashed border-emerald-400/75 shadow-[inset_0_0_0_1px_rgba(16,185,129,0.2)]">
-                <span className="absolute top-2.5 right-2.5 rounded-full bg-slate-950/75 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300 backdrop-blur-sm">
-                  Giữ đầu &amp; hai tay trong khung 1:1
+            {/* Khung dẫn hướng toàn khung hình (backend giữ nguyên 100% góc nhìn rộng) */}
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-3">
+              <div
+                className={`relative h-[92%] w-[86%] rounded-2xl border-2 border-dashed transition-colors ${
+                  framingHint.status === "ok"
+                    ? "border-emerald-400/75"
+                    : framingHint.status === "too_close" || framingHint.status === "too_low"
+                      ? "border-amber-400/85"
+                      : "border-slate-300/45"
+                }`}
+              >
+                <span
+                  className={`absolute top-2 right-2 rounded-full px-2.5 py-0.5 text-[11px] font-medium backdrop-blur-sm ${
+                    framingHint.status === "ok"
+                      ? "bg-emerald-950/80 text-emerald-300"
+                      : framingHint.status === "too_close" || framingHint.status === "too_low"
+                        ? "bg-amber-950/85 text-amber-300"
+                        : "bg-slate-950/75 text-slate-200"
+                  }`}
+                >
+                  {framingHint.message}
                 </span>
               </div>
-              <div className="flex-1 bg-slate-950/45" />
             </div>
 
             <div className="pointer-events-none absolute inset-0 flex flex-col justify-between p-3">

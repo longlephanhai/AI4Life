@@ -221,7 +221,61 @@ class VSLInferenceEngine:
             "top_candidates": candidates,
         }
 
-    def _predict_single_window(self, frames_kp) -> dict:
+    def _decode_ctc_glosses(self, ctc_probs) -> Tuple[List[str], float, bool]:
+        """
+        Giải mã chuỗi Gloss từ CTC Head.
+        Nếu argmax bị <blank> lấn át (do cấu hình train), trích xuất các đỉnh xác suất non-blank.
+        Trả về: (glosses, ctc_conf, used_argmax).
+        """
+        max_ctc_probs, ctc_preds = ctc_probs.max(dim=-1)
+        blank_idx = self.gloss_vocab.blank_idx
+
+        ctc_seq: List[int] = []
+        prev = -1
+        for idx_val in ctc_preds.tolist():
+            if idx_val != prev and idx_val != blank_idx:
+                ctc_seq.append(idx_val)
+            prev = idx_val
+
+        if ctc_seq:
+            non_blank = ctc_preds != blank_idx
+            ctc_conf = float(max_ctc_probs[non_blank].mean()) if non_blank.any() else 0.0
+            return self.gloss_vocab.decode(ctc_seq), ctc_conf, True
+
+        # Fallback: trích đỉnh non-blank khi <blank> chiếm xác suất cao ở mọi frame
+        nb_probs = ctc_probs.clone()
+        for sp_idx in (
+            self.gloss_vocab.pad_idx,
+            self.gloss_vocab.bos_idx,
+            self.gloss_vocab.eos_idx,
+            self.gloss_vocab.unk_idx,
+            blank_idx,
+        ):
+            if 0 <= sp_idx < nb_probs.size(-1):
+                nb_probs[:, sp_idx] = 0.0
+
+        peak_vals, peak_ids = nb_probs.max(dim=-1)
+        peak_seq: List[int] = []
+        peak_scores: List[float] = []
+        last_tok = -1
+        gap_frames = 0
+        for val, idx_val in zip(peak_vals.tolist(), peak_ids.tolist()):
+            if val >= 0.06:
+                if idx_val != last_tok or gap_frames >= 8:
+                    peak_seq.append(idx_val)
+                    peak_scores.append(val)
+                last_tok = idx_val
+                gap_frames = 0
+            else:
+                gap_frames += 1
+
+        if peak_seq:
+            avg_peak = float(sum(peak_scores) / len(peak_scores))
+            return self.gloss_vocab.decode(peak_seq), avg_peak, False
+
+        return [], 0.0, False
+
+    def _predict_single_window(self, frames_kp, min_hand_ratio: float = 0.22) -> dict:
         """
         Chạy suy luận 1 cửa sổ chuỗi keypoints (T, 411) qua mô hình PyTorch SLTModel.
         """
@@ -249,7 +303,7 @@ class VSLInferenceEngine:
         hand_present = (np.abs(lhand).sum(axis=-1) > 0) | (np.abs(rhand).sum(axis=-1) > 0)
         hand_ratio = float(hand_present.mean())
 
-        if hand_ratio < 0.15:
+        if hand_ratio < min_hand_ratio:
             return {
                 "is_recognized": False,
                 "recognition_status": "hands_not_detected",
@@ -266,7 +320,18 @@ class VSLInferenceEngine:
             kp_vel[1:] = kp[1:] - kp[:-1]
 
         hand_vel = float(np.linalg.norm(kp_vel[:, 285:411], axis=-1).mean())
-        if hand_vel < 0.02:
+        if T >= 6:
+            kernel = np.ones(5, dtype=np.float32) / 5.0
+            smoothed_hand = np.apply_along_axis(
+                lambda col: np.convolve(col, kernel, mode="valid"),
+                axis=0,
+                arr=kp[:, 285:411],
+            )
+            smooth_vel = float(np.linalg.norm(np.diff(smoothed_hand, axis=0), axis=-1).mean())
+        else:
+            smooth_vel = hand_vel
+
+        if hand_vel < 0.02 or smooth_vel < 0.015:
             return {
                 "is_recognized": False,
                 "recognition_status": "no_movement",
@@ -280,32 +345,36 @@ class VSLInferenceEngine:
         src = torch.from_numpy(kp_combined).float().unsqueeze(0).to(self.device)
         src_mask = torch.zeros(1, T, dtype=torch.bool).to(self.device)
 
+        max_decode_len = self.cfg.get("evaluation", {}).get("max_decode_len", 30)
+        beam_size = int(self.cfg.get("evaluation", {}).get("beam_size", 4))
+
         with torch.no_grad():
-            # 4. Giải mã CTC Gloss trực tiếp từ Visual Encoder (không bị nhiễu bởi Language Model)
+            # 4. Giải mã CTC Gloss trực tiếp từ Visual Encoder (có fallback trích đỉnh non-blank)
             memory = self.model.encode(src, src_key_padding_mask=src_mask)
             ctc_logits = self.model.ctc_head(memory)
             ctc_probs = F.softmax(ctc_logits, dim=-1)[0]
-            max_ctc_probs, ctc_preds = ctc_probs.max(dim=-1)
-            blank_idx = self.gloss_vocab.blank_idx
+            glosses, ctc_conf, ctc_used_argmax = self._decode_ctc_glosses(ctc_probs)
 
-            ctc_seq = []
-            prev = -1
-            for idx_val in ctc_preds.tolist():
-                if idx_val != prev and idx_val != blank_idx:
-                    ctc_seq.append(idx_val)
-                prev = idx_val
-            glosses = self.gloss_vocab.decode(ctc_seq)
-            non_blank = ctc_preds != blank_idx
-            ctc_conf = float(max_ctc_probs[non_blank].mean()) if non_blank.any() else 0.0
-
-            # 5. Giải mã câu dịch kèm xác suất Softmax thực tế của từng từ
-            preds, batch_probs = self.model.greedy_decode(
-                src, src_mask,
-                bos_idx=self.trans_vocab.bos_idx,
-                eos_idx=self.trans_vocab.eos_idx,
-                max_len=self.cfg.get("evaluation", {}).get("max_decode_len", 30),
-                return_probs=True,
-            )
+            # 5. Giải mã câu dịch bằng Beam Search (tái sử dụng memory), fallback Greedy nếu cần
+            if hasattr(self.model, "beam_search_decode") and beam_size > 1:
+                preds, batch_probs = self.model.beam_search_decode(
+                    src, src_mask,
+                    bos_idx=self.trans_vocab.bos_idx,
+                    eos_idx=self.trans_vocab.eos_idx,
+                    beam_size=beam_size,
+                    max_len=max_decode_len,
+                    length_penalty=0.6,
+                    return_probs=True,
+                    memory=memory,
+                )
+            else:
+                preds, batch_probs = self.model.greedy_decode(
+                    src, src_mask,
+                    bos_idx=self.trans_vocab.bos_idx,
+                    eos_idx=self.trans_vocab.eos_idx,
+                    max_len=max_decode_len,
+                    return_probs=True,
+                )
 
             # 5b. Kiểm định phân phối đặc trưng bằng OOD Feature Bank
             ood_info = self._score_ood_bank(memory, top_k=5)
@@ -316,6 +385,25 @@ class VSLInferenceEngine:
         hyp_norm = self._normalize_clause_key(" ".join(hyp))
         ood_sim = ood_info["max_sim"] if ood_info else None
         ood_matches = ood_info["top_candidates"][:3] if ood_info else []
+
+        # Chặn các câu "hố hút" hay đoán nhầm khi mất tay / quay webcam gần
+        BLOCKED_ATTRACTOR_CLAUSES = {
+            "tôi cao 1 mét 60",
+            "tôi cảm thấy bình thường",
+            "tôi bình thường",
+        }
+        if hyp_norm in BLOCKED_ATTRACTOR_CLAUSES:
+            logger.info(f"[AI Engine] Đã chặn câu dễ nhầm: '{hyp_norm}' (avg_prob={avg_prob:.3f})")
+            return {
+                "is_recognized": False,
+                "recognition_status": "out_of_vocabulary",
+                "fallback_message": "Cử chỉ chưa khớp rõ với câu triệu chứng. Vui lòng thực hiện lại rõ hơn hoặc sử dụng bảng hỗ trợ bên dưới.",
+                "gloss_sequence": [],
+                "translation": "",
+                "confidence": round(min(avg_prob, 0.35), 3),
+                "ood_similarity": round(ood_sim, 3) if ood_sim is not None else None,
+                "ood_top_matches": [m for m in ood_matches if m not in BLOCKED_ATTRACTOR_CLAUSES],
+            }
 
         # 6. Chặn Out-of-Vocabulary: kết hợp Softmax + Feature Bank để chống tự tin ảo
         if avg_prob < 0.38:
@@ -337,9 +425,6 @@ class VSLInferenceEngine:
                 f"[AI Engine] OOD check: ood_sim={ood_sim:.3f}, avg_prob={avg_prob:.3f}, "
                 f"in_top5={in_top_bank}, hyp='{hyp_norm}', top1='{ood_matches[0] if ood_matches else ''}'"
             )
-            # Ngưỡng cân bằng cho webcam thực tế:
-            # - Chặn cứng khi vector lệch hẳn khỏi phân phối mẫu chuẩn (< 0.64)
-            # - Hoặc ở vùng ranh giới (< 0.70) mà câu Decoder không khớp Top-5 láng giềng trong bank
             if ood_sim < 0.64 or (ood_sim < 0.70 and not in_top_bank):
                 conf = round(min(avg_prob, ood_sim * 0.8), 3)
                 return {
@@ -353,11 +438,10 @@ class VSLInferenceEngine:
                     "ood_top_matches": ood_matches,
                 }
 
-        # 7. Tính độ tin cậy tổng hợp (giữ thang điểm ổn định cho cả sliding window)
-        effective_ctc = ctc_conf if len(glosses) > 0 else avg_prob
+        # 7. Tính độ tin cậy tổng hợp (chỉ pha ctc_conf khi CTC argmax thực sự có tín hiệu)
+        effective_ctc = ctc_conf if (ctc_used_argmax and len(glosses) > 0) else avg_prob
         confidence = round(0.4 * effective_ctc + 0.6 * avg_prob, 3)
 
-        # Nới lỏng ngưỡng chấp nhận từ 0.58 xuống 0.40
         if confidence < 0.40:
             return {
                 "is_recognized": False,
@@ -373,11 +457,11 @@ class VSLInferenceEngine:
         translation = re.sub(r"\s+([.?!,])", r"\1", " ".join(hyp)).strip().capitalize()
         words = [w for w in hyp if w not in [".", "?", ",", "!"]]
 
-        # 8. Chống ảo giác tự động điền nốt câu (Incomplete Gesture & Hallucination Guard)
+        # 8. Chống ảo giác tự động điền nốt câu (chỉ kích hoạt khi bằng chứng thực sự ngắn/yếu)
         PRONOUN_STARTERS = {"TÔI", "BẠN", "BÁC-SĨ", "ANH", "CHỊ", "CÔ", "CHÚ", "EM", "CHÚNG-TÔI", "NGƯỜI"}
+        weak_evidence = (T < 45) or (avg_prob < 0.55) or (ood_sim is not None and ood_sim < 0.72)
 
-        # Trường hợp A: Người dùng mới chỉ làm 1 cử chỉ đại từ mở đầu (ví dụ: chỉ mới làm TÔI rồi đứng im)
-        if len(glosses) == 1 and glosses[0] in PRONOUN_STARTERS:
+        if weak_evidence and len(glosses) == 1 and glosses[0] in PRONOUN_STARTERS:
             starter = glosses[0]
             return {
                 "is_recognized": False,
@@ -388,8 +472,7 @@ class VSLInferenceEngine:
                 "confidence": 0.45,
             }
 
-        # Trường hợp B: CTC chỉ thấy 1 động tác đơn lẻ bất kỳ, nhưng Decoder lại tự biên tự diễn câu dài >= 4 từ
-        if len(glosses) == 1 and len(words) >= 4:
+        if weak_evidence and len(glosses) == 1 and len(words) >= 4:
             single_word = glosses[0]
             return {
                 "is_recognized": False,
@@ -400,7 +483,7 @@ class VSLInferenceEngine:
                 "confidence": 0.42,
             }
 
-        if not glosses:
+        if len(glosses) <= 1 and len(words) >= 2:
             try:
                 from vsl_synthesizer import vsl_synthesizer
 
@@ -427,13 +510,13 @@ class VSLInferenceEngine:
     def _split_by_pauses(
         self,
         frames_kp,
-        vel_threshold: float = 0.03,
-        min_pause_frames: int = 10,
+        vel_threshold: float = 0.025,
+        min_pause_frames: int = 8,
         min_segment_frames: int = 24,
     ) -> List:
         """
         Tách chuỗi keypoint dài thành các đoạn câu độc lập dựa trên khoảng nghỉ
-        (tay hạ/đứng yên liên tiếp >= min_pause_frames).
+        (làm mượt vận tốc tay để tránh nhiễu rung webcam làm vỡ khoảng nghỉ).
         """
         import numpy as np
 
@@ -444,14 +527,15 @@ class VSLInferenceEngine:
         kp_norm = self._normalize_skeleton(frames_kp)
         vel = np.zeros_like(kp_norm)
         vel[1:] = kp_norm[1:] - kp_norm[:-1]
-        hand_vel = np.linalg.norm(vel[:, 285:411], axis=-1)
+        hand_vel_raw = np.linalg.norm(vel[:, 285:411], axis=-1)
+        kernel = np.ones(5, dtype=np.float32) / 5.0
+        hand_vel = np.convolve(hand_vel_raw, kernel, mode="same")
 
         lhand = frames_kp[:, 285:348]
         rhand = frames_kp[:, 348:411]
         hand_present = (np.abs(lhand).sum(axis=-1) > 0) | (np.abs(rhand).sum(axis=-1) > 0)
         active = hand_present & (hand_vel >= vel_threshold)
 
-        # Tìm các khoảng nghỉ (active == False) liên tiếp >= min_pause_frames
         pause_runs = []
         run_start = None
         for idx, is_act in enumerate(active):
@@ -464,14 +548,28 @@ class VSLInferenceEngine:
         if run_start is not None and (T - run_start) >= min_pause_frames:
             pause_runs.append((run_start, T))
 
+        def _trim_inactive(seg_start: int, seg_end: int):
+            sub_act = np.where(active[seg_start:seg_end])[0]
+            if len(sub_act) == 0:
+                return None
+            s_idx = max(seg_start, seg_start + int(sub_act[0]) - 3)
+            e_idx = min(seg_end, seg_start + int(sub_act[-1]) + 4)
+            if e_idx - s_idx < min_segment_frames:
+                return None
+            return frames_kp[s_idx:e_idx]
+
         segments = []
         cursor = 0
         for p_start, p_end in pause_runs:
             if p_start - cursor >= min_segment_frames:
-                segments.append(frames_kp[cursor:p_start])
+                trimmed = _trim_inactive(cursor, p_start)
+                if trimmed is not None:
+                    segments.append(trimmed)
             cursor = p_end
         if T - cursor >= min_segment_frames:
-            segments.append(frames_kp[cursor:T])
+            trimmed = _trim_inactive(cursor, T)
+            if trimmed is not None:
+                segments.append(trimmed)
 
         return segments if len(segments) >= 2 else []
 
@@ -517,6 +615,15 @@ class VSLInferenceEngine:
             merged_glosses.extend(r.get("gloss_sequence") or [])
         avg_conf = round(sum(r["confidence"] for r in deduped) / len(deduped), 3)
 
+        clause_items = [
+            {
+                "translation": self._format_clause_text(r["translation"]),
+                "gloss_sequence": r.get("gloss_sequence") or [],
+                "confidence": r.get("confidence", 0.0),
+            }
+            for r in deduped
+        ]
+
         return {
             "is_recognized": True,
             "recognition_status": "recognized",
@@ -524,37 +631,43 @@ class VSLInferenceEngine:
             "gloss_sequence": merged_glosses,
             "translation": merged_text,
             "confidence": avg_conf,
-            "clauses": [self._format_clause_text(r["translation"]) for r in deduped],
+            "clauses": [c["translation"] for c in clause_items],
+            "clause_items": clause_items,
         }
 
     def _predict_sliding_windows(
         self,
         frames_kp,
-        window_size: int = 90,
+        window_sizes: Tuple[int, ...] = (90, 125),
         stride: int = 35,
-        min_window_conf: float = 0.88,
+        min_window_conf: float = 0.84,
     ) -> Optional[dict]:
         """
-        Cửa sổ trượt cho video dài ký hiệu liên tiếp không có khoảng nghỉ rõ ràng.
-        Chỉ giữ các cửa sổ đạt độ tin cậy cao để tránh tách vỡ câu đơn.
+        Cửa sổ trượt đa kích thước cho video dài ký hiệu liên tiếp không có khoảng nghỉ rõ ràng.
+        Giữ thứ tự thời gian của các mệnh đề đạt ngưỡng tin cậy và có đủ bàn tay trong khung.
         """
         T = len(frames_kp)
-        if T <= window_size + 25:
+        min_win = min(window_sizes)
+        if T <= min_win + 20:
             return None
 
-        starts = list(range(0, max(1, T - window_size + 1), stride))
-        last_start = T - window_size
-        if last_start > starts[-1]:
-            starts.append(last_start)
+        scored_candidates: List[Tuple[int, dict]] = []
+        for win_size in window_sizes:
+            if T <= win_size + 15:
+                continue
+            starts = list(range(0, max(1, T - win_size + 1), stride))
+            last_start = T - win_size
+            if last_start > starts[-1]:
+                starts.append(last_start)
 
-        candidates: List[dict] = []
-        for s in starts:
-            chunk = frames_kp[s : s + window_size]
-            res = self._predict_single_window(chunk)
-            if res.get("is_recognized") and res.get("confidence", 0.0) >= min_window_conf:
-                candidates.append(res)
+            for s in starts:
+                chunk = frames_kp[s : s + win_size]
+                res = self._predict_single_window(chunk, min_hand_ratio=0.45)
+                if res.get("is_recognized") and res.get("confidence", 0.0) >= min_window_conf:
+                    scored_candidates.append((s, res))
 
-        merged = self._merge_clause_results(candidates)
+        scored_candidates.sort(key=lambda x: (x[0], -x[1].get("confidence", 0.0)))
+        merged = self._merge_clause_results([r for _, r in scored_candidates])
         if merged and len(merged.get("clauses", [])) >= 2:
             return merged
         return None
@@ -571,31 +684,35 @@ class VSLInferenceEngine:
 
                 # 1. Thử tách theo khoảng nghỉ chuyển động tay (pause segmentation) cho video dài
                 segments = self._split_by_pauses(frames_kp)
+                merged_pause = None
                 if segments:
                     seg_results = [self._predict_single_window(seg) for seg in segments]
                     merged_pause = self._merge_clause_results(seg_results)
-                    if merged_pause:
+                    if merged_pause and len(merged_pause.get("clauses", [])) >= 2:
                         return merged_pause
 
                 # 2. Suy luận 1 cửa sổ chuẩn (giữ nguyên độ chính xác cho câu đơn)
                 single_res = self._predict_single_window(frames_kp[:max_seq_len])
 
-                # 3. Nếu chuỗi dài (>4.5s) và câu đơn fail hoặc chưa thật sự chắc chắn (>7s hoặc conf < 0.94)
-                if T_total > 140 and (
+                # 3. Nếu chuỗi dài (>4.3s) và câu đơn fail hoặc dài vượt 1 câu (>6.3s) hoặc chưa chắc chắn
+                if T_total > 130 and (
                     not single_res.get("is_recognized")
-                    or T_total > 210
-                    or single_res.get("confidence", 0.0) < 0.94
+                    or T_total > 190
+                    or single_res.get("confidence", 0.0) < 0.85
                 ):
                     slid = self._predict_sliding_windows(frames_kp)
                     if slid and (
                         not single_res.get("is_recognized")
-                        or T_total > 210
-                        or (
-                            slid.get("confidence", 0.0) >= 0.93
-                            and slid.get("confidence", 0.0) > single_res.get("confidence", 0.0)
-                        )
+                        or T_total > 190
+                        or slid.get("confidence", 0.0) >= single_res.get("confidence", 0.0)
                     ):
                         return slid
+
+                if merged_pause and (
+                    not single_res.get("is_recognized")
+                    or merged_pause.get("confidence", 0.0) >= 0.88
+                ):
+                    return merged_pause
 
                 return single_res
             except Exception as e:
@@ -673,6 +790,7 @@ class VSLInferenceEngine:
                 "has_left_hand": bool(np.abs(lhand).sum() > 0),
                 "has_right_hand": bool(np.abs(rhand).sum() > 0),
                 "clauses": res.get("clauses"),
+                "clause_items": res.get("clause_items"),
                 "ood_similarity": res.get("ood_similarity"),
                 "ood_top_matches": res.get("ood_top_matches"),
             }
@@ -690,16 +808,19 @@ class VSLInferenceEngine:
 
     def _crop_center_square(self, frame):
         """
-        Cắt khung hình vuông ở chính giữa để bảo toàn tỉ lệ 1:1,
-        tránh làm bẹp ngang cơ thể và biến dạng ngón tay khi camera là 16:9 hoặc 4:3.
+        Resize giữ nguyên tỉ lệ khung hình (cạnh dài tối đa 640px), KHÔNG thêm viền đen
+        để MediaPipe Holistic phát hiện bàn tay và cơ thể ở độ sắc nét cao nhất.
         """
         import cv2
+
         h, w = frame.shape[:2]
-        min_dim = min(h, w)
-        sy = (h - min_dim) // 2
-        sx = (w - min_dim) // 2
-        cropped = frame[sy:sy + min_dim, sx:sx + min_dim]
-        return cv2.resize(cropped, (360, 360), interpolation=cv2.INTER_AREA)
+        max_dim = max(h, w)
+        if max_dim > 640:
+            scale = 640.0 / max_dim
+            new_w = max(2, int(round(w * scale)))
+            new_h = max(2, int(round(h * scale)))
+            return cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        return frame
 
     def _interpolate_hands(self, frames_kp):
         """
@@ -831,30 +952,44 @@ class VSLInferenceEngine:
                 pos_msec = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
                 timestamps_sec.append(pos_msec / 1000.0)
 
-                # Cắt vuông trung tâm để bảo toàn tỉ lệ 1:1 giải phẫu học
-                frame_sq = self._crop_center_square(frame)
-                rgb = cv2.cvtColor(frame_sq, cv2.COLOR_BGR2RGB)
+                # Resize giữ tỉ lệ gốc (không chèn viền đen gây suy giảm MediaPipe),
+                # sau đó quy đổi tọa độ sang hệ vuông 1:1 chuẩn giải phẫu học
+                frame_proc = self._crop_center_square(frame)
+                fh, fw = frame_proc.shape[:2]
+                side = float(max(fw, fh))
+                x_off = (side - fw) * 0.5
+                y_off = (side - fh) * 0.5
+                sx_ratio = fw / side
+                sy_ratio = fh / side
+                ox_ratio = x_off / side
+                oy_ratio = y_off / side
+
+                rgb = cv2.cvtColor(frame_proc, cv2.COLOR_BGR2RGB)
                 res = holistic.process(rgb)
                 vec = np.zeros(TOTAL_DIM, dtype=np.float32)
                 idx = 0
                 if res.pose_landmarks:
                     for li in POSE_LANDMARKS:
-                        vec[idx:idx+3] = [res.pose_landmarks.landmark[li].x, res.pose_landmarks.landmark[li].y, res.pose_landmarks.landmark[li].z]
+                        lm = res.pose_landmarks.landmark[li]
+                        vec[idx:idx+3] = [lm.x * sx_ratio + ox_ratio, lm.y * sy_ratio + oy_ratio, lm.z * sx_ratio]
                         idx += 3
                 else: idx += 75
                 if res.face_landmarks:
                     for li in FACE_LANDMARKS:
-                        vec[idx:idx+3] = [res.face_landmarks.landmark[li].x, res.face_landmarks.landmark[li].y, res.face_landmarks.landmark[li].z]
+                        lm = res.face_landmarks.landmark[li]
+                        vec[idx:idx+3] = [lm.x * sx_ratio + ox_ratio, lm.y * sy_ratio + oy_ratio, lm.z * sx_ratio]
                         idx += 3
                 else: idx += 210
                 if res.left_hand_landmarks:
                     for li in range(21):
-                        vec[idx:idx+3] = [res.left_hand_landmarks.landmark[li].x, res.left_hand_landmarks.landmark[li].y, res.left_hand_landmarks.landmark[li].z]
+                        lm = res.left_hand_landmarks.landmark[li]
+                        vec[idx:idx+3] = [lm.x * sx_ratio + ox_ratio, lm.y * sy_ratio + oy_ratio, lm.z * sx_ratio]
                         idx += 3
                 else: idx += 63
                 if res.right_hand_landmarks:
                     for li in range(21):
-                        vec[idx:idx+3] = [res.right_hand_landmarks.landmark[li].x, res.right_hand_landmarks.landmark[li].y, res.right_hand_landmarks.landmark[li].z]
+                        lm = res.right_hand_landmarks.landmark[li]
+                        vec[idx:idx+3] = [lm.x * sx_ratio + ox_ratio, lm.y * sy_ratio + oy_ratio, lm.z * sx_ratio]
                         idx += 3
                 frames.append(vec)
         cap.release()
