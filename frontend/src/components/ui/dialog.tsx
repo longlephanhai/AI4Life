@@ -3,11 +3,14 @@ import { X } from "lucide-react"
 import { AnimatePresence, motion } from "motion/react"
 import { Button } from "@/components/ui/button"
 
+import { cn } from "@/lib/utils"
+
 interface DialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   title: string
   description?: string
+  className?: string
   children: React.ReactNode
 }
 
@@ -16,6 +19,7 @@ export function Dialog({
   onOpenChange,
   title,
   description,
+  className,
   children,
 }: DialogProps) {
   React.useEffect(() => {
@@ -49,7 +53,10 @@ export function Dialog({
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.97, y: 4 }}
             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="relative z-10 w-full max-w-lg rounded-xl border bg-popover p-6 text-popover-foreground shadow-lg"
+            className={cn(
+              "relative z-10 w-full max-w-lg rounded-xl border bg-popover p-6 text-popover-foreground shadow-lg",
+              className,
+            )}
           >
             <div className="flex items-start justify-between gap-4 pb-4">
               <div className="space-y-1">

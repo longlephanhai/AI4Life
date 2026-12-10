@@ -624,6 +624,7 @@ function drawRawSkeleton(
 interface VslSkeletonPlayerProps {
   data: VslSynthesizeResponse | null
   isLoading?: boolean
+  compact?: boolean
   onActiveGlossChange?: (gloss: string | null) => void
 }
 
@@ -633,6 +634,7 @@ type PlaybackRate = (typeof PLAYBACK_RATES)[number]
 export function VslSkeletonPlayer({
   data,
   isLoading = false,
+  compact = false,
   onActiveGlossChange,
 }: VslSkeletonPlayerProps) {
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null)
@@ -743,7 +745,11 @@ export function VslSkeletonPlayer({
 
   if (isLoading) {
     return (
-      <div className="flex h-64 items-center justify-center gap-2.5 rounded-xl border bg-[#121620] text-sm text-slate-300">
+      <div
+        className={`flex items-center justify-center gap-2.5 rounded-xl border bg-[#121620] text-sm text-slate-300 ${
+          compact ? "h-40" : "h-64"
+        }`}
+      >
         <Loader2 className="size-5 animate-spin text-primary" />
         <span>Đang tổng hợp ký hiệu VSL phản hồi...</span>
       </div>
@@ -755,7 +761,11 @@ export function VslSkeletonPlayer({
   }
 
   return (
-    <div className="space-y-3 rounded-xl border bg-slate-950/95 p-3.5 text-white">
+    <div
+      className={`rounded-xl border bg-slate-950/95 text-white ${
+        compact ? "space-y-2 p-2.5" : "space-y-3 p-3.5"
+      }`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
           <Hand className="size-4 text-emerald-400" />
@@ -844,8 +854,16 @@ export function VslSkeletonPlayer({
         </div>
       </div>
 
-      <div className="grid gap-4 md:grid-cols-[300px_1fr] items-center">
-        <div className="relative mx-auto aspect-square w-full max-w-[300px] overflow-hidden rounded-lg border border-slate-800 bg-[#0d1320]">
+      <div
+        className={`grid items-center ${
+          compact ? "gap-2.5 md:grid-cols-[152px_1fr]" : "gap-4 md:grid-cols-[300px_1fr]"
+        }`}
+      >
+        <div
+          className={`relative mx-auto aspect-square w-full overflow-hidden rounded-lg border border-slate-800 bg-[#0d1320] ${
+            compact ? "max-w-[152px]" : "max-w-[300px]"
+          }`}
+        >
           <canvas ref={canvasRef} className="size-full object-contain" />
           <span className="absolute bottom-2 left-2 rounded-full bg-slate-950/80 px-2 py-0.5 text-[11px] font-medium text-slate-300 tabular-nums">
             Frame {frameIdx + 1}/{data.frames.length}

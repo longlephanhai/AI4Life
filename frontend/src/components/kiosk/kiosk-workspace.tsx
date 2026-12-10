@@ -580,12 +580,16 @@ export function KioskWorkspace() {
   const showFallbackOptions = !isRecognized || forceShowFallback
 
   return (
-    <div className="flex w-full flex-col gap-6">
+    <div className={`flex w-full flex-col ${activeTicket ? "gap-2 lg:gap-3" : "gap-6"}`}>
       {/* Thanh chọn kiểu chữ Song ngữ (Tiếng Việt + Trật tự ngữ pháp VSL) */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-muted/35 px-4 py-2.5">
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <Languages className="size-4 text-primary shrink-0" aria-hidden />
-          <span>
+      <div
+        className={`flex items-center justify-between gap-2 rounded-xl border bg-muted/35 px-3 ${
+          activeTicket ? "flex-nowrap py-1.5" : "flex-wrap px-4 py-2.5"
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+          <Languages className="size-4 shrink-0 text-primary" aria-hidden />
+          <span className={activeTicket ? "hidden lg:inline" : ""}>
             Chế độ hiển thị chữ cho người thăm khám:{" "}
             <strong className="text-foreground">
               {showVslOrder
@@ -593,18 +597,23 @@ export function KioskWorkspace() {
                 : "Chỉ Tiếng Việt chuẩn"}
             </strong>
           </span>
+          {activeTicket && (
+            <span className="truncate font-semibold text-foreground lg:hidden">
+              {showVslOrder ? "Song ngữ Việt + VSL" : "Chỉ Tiếng Việt"}
+            </span>
+          )}
         </div>
         <button
           type="button"
           onClick={() => setShowVslOrder((prev) => !prev)}
           aria-pressed={showVslOrder}
-          className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+          className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors ${
             showVslOrder
               ? "border-primary/40 bg-primary/15 text-primary hover:bg-primary/20"
               : "border-border bg-background text-muted-foreground hover:text-foreground"
           }`}
         >
-          <span>{showVslOrder ? "Đang bật dòng VSL" : "Đang ẩn dòng VSL"}</span>
+          <span>{showVslOrder ? "Dòng VSL" : "Ẩn VSL"}</span>
           <span className="rounded bg-background/80 px-1.5 py-0.5 text-[10px] uppercase">
             {showVslOrder ? "Bật" : "Tắt"}
           </span>

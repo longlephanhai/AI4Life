@@ -26,6 +26,7 @@ interface CameraStageProps {
   activeVideoName: string | null
   samplePlaybackData?: SampleKeypointsResponse | null
   isLoadingSample?: boolean
+  inModal?: boolean
   onUploadVideo: (file: File) => void
   onCameraActivated: () => void
   onSimulateUnknownSign?: () => void
@@ -102,6 +103,7 @@ export function CameraStage({
   activeVideoName,
   samplePlaybackData,
   isLoadingSample = false,
+  inModal = false,
   onUploadVideo,
   onCameraActivated,
   onSimulateUnknownSign,
@@ -871,12 +873,16 @@ export function CameraStage({
     }
   }
 
+  const Wrapper = inModal ? "div" : Card
+
   return (
-    <Card className="flex flex-col gap-4 p-6">
+    <Wrapper className={inModal ? "flex flex-col gap-3" : "flex flex-col gap-4 p-6"}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Activity className="size-5 text-primary" aria-hidden />
-          <h2 className="text-lg font-semibold">Khung Thu Nhận & Mô Phỏng Ký Hiệu</h2>
+          <h2 className={inModal ? "text-base font-semibold" : "text-lg font-semibold"}>
+            Khung Thu Nhận &amp; Mô Phỏng Ký Hiệu
+          </h2>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -945,8 +951,10 @@ export function CameraStage({
           compactCameraView
             ? "max-w-[480px]"
             : isCameraOn && cameraRatio === "4:3"
-              ? "max-w-[640px]"
-              : ""
+              ? "max-w-[560px]"
+              : inModal
+                ? "max-w-[680px]"
+                : ""
         } ${isCameraOn && cameraRatio === "4:3" ? "aspect-[4/3]" : "aspect-video"}`}
       >
         <video
@@ -1266,6 +1274,6 @@ export function CameraStage({
           </Button>
         )}
       </div>
-    </Card>
+    </Wrapper>
   )
 }

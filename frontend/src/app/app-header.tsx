@@ -35,7 +35,7 @@ export function AppHeader({
               <h1 className="truncate font-display text-base font-bold tracking-tight sm:text-lg">
                 SignBridge AI
               </h1>
-              <Badge variant="accent">
+              <Badge variant="accent" className="shrink-0 whitespace-nowrap">
                 {mode === "kiosk" ? "Kiosk Bệnh Nhân" : "Bàn Tiếp Nhận"}
               </Badge>
             </div>
@@ -52,7 +52,7 @@ export function AppHeader({
           {/* Role-specific header action */}
           {mode === "kiosk" ? (
             // Màn người thăm khám: Chỉ hiển thị huy hiệu vai trò, KHÔNG có nút chuyển sang màn tiếp nhận
-            <div className="flex items-center gap-1.5 rounded-lg border bg-muted/50 px-3 py-1.5 text-xs font-semibold text-muted-foreground">
+            <div className="hidden items-center gap-1.5 rounded-lg border bg-muted/50 px-3 py-1.5 text-xs font-semibold text-muted-foreground md:flex">
               <UserCheck className="size-4 text-primary" aria-hidden />
               <span>Dành cho Người Thăm Khám</span>
             </div>

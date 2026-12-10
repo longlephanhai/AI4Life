@@ -79,7 +79,7 @@ export function App() {
           onToggleTheme={() => setIsDark((prev) => !prev)}
         />
 
-        <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-5 md:px-6 lg:px-8">
+        <main className="mx-auto w-full max-w-[1600px] flex-1 px-3 py-2 md:px-6 md:py-4 lg:px-8">
           <AnimatePresence mode="wait" initial={false}>
             {mode === "kiosk" ? (
               <motion.div
@@ -105,9 +105,12 @@ export function App() {
           </AnimatePresence>
         </main>
 
-        <footer className="border-t py-4 text-center text-xs text-muted-foreground/70">
-          <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2 px-4 md:px-6 lg:px-8">
-            <p>SignBridge AI — Nền tảng Tiếp nhận Y tế Ban đầu cho Người Khiếm thính (VSL)</p>
+        <footer className="border-t py-2.5 text-center text-[11px] text-muted-foreground/70 md:py-3 md:text-xs">
+          <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2 px-3 md:px-6 lg:px-8">
+            <p className="hidden sm:block">
+              SignBridge AI — Nền tảng Tiếp nhận Y tế Ban đầu cho Người Khiếm thính (VSL)
+            </p>
+            <p className="sm:hidden">SignBridge AI — Kiosk VSL</p>
             <div className="flex items-center gap-3">
               {mode === "kiosk" ? (
                 <button
