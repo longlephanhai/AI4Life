@@ -1,6 +1,49 @@
+import * as React from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { api } from "@/lib/api"
-import type { ConfirmPayload } from "@/lib/types"
+import {
+  clearAuthSession,
+  getAuthState,
+  setAuthSession,
+  subscribeAuthState,
+} from "@/lib/auth-storage"
+import type { ConfirmPayload, QueueScope } from "@/lib/types"
+
+export function useStaffAuth() {
+  const qc = useQueryClient()
+  const authState = React.useSyncExternalStore(
+    subscribeAuthState,
+    getAuthState,
+    getAuthState,
+  )
+
+  const loginMutation = useMutation({
+    mutationFn: ({ username, password }: { username: string; password: string }) =>
+      api.loginStaff(username, password),
+    onSuccess: (res) => {
+      setAuthSession(res.access_token, res.staff)
+      void qc.invalidateQueries({ queryKey: ["queue"] })
+      void qc.invalidateQueries({ queryKey: ["staff-list"] })
+    },
+  })
+
+  const logout = React.useCallback(() => {
+    clearAuthSession()
+    qc.removeQueries({ queryKey: ["queue"] })
+    qc.removeQueries({ queryKey: ["staff-list"] })
+    if (window.signbridgeDesktop?.closePatientScreen) {
+      void window.signbridgeDesktop.closePatientScreen()
+    }
+  }, [qc])
+
+  return {
+    token: authState.token,
+    staff: authState.staff,
+    isAuthenticated: Boolean(authState.token && authState.staff),
+    loginMutation,
+    logout,
+  }
+}
 
 export function useHealth() {
   return useQuery({
@@ -26,11 +69,118 @@ export function useScenarios() {
   })
 }
 
-export function useQueue() {
+export function useQueue(enabled = true, scope: QueueScope = "all") {
   return useQuery({
-    queryKey: ["queue"],
-    queryFn: () => api.getQueue(),
-    refetchInterval: 2000,
+    queryKey: ["queue", scope],
+    queryFn: () => api.getQueue(scope),
+    enabled,
+    refetchInterval: enabled ? 2000 : false,
+  })
+}
+
+export function useStaffList(enabled = true) {
+  return useQuery({
+    queryKey: ["staff-list"],
+    queryFn: () => api.getStaffList(),
+    enabled,
+    staleTime: 30000,
+  })
+}
+
+export function useKiosks(enabled = true) {
+  return useQuery({
+    queryKey: ["kiosks"],
+    queryFn: () => api.getKiosks(),
+    enabled,
+    refetchInterval: enabled ? 4000 : false,
+  })
+}
+
+export function useKioskState(kioskId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: ["kiosk-state", kioskId],
+    queryFn: () => api.getKioskState(kioskId!),
+    enabled: Boolean(kioskId) && enabled,
+    refetchInterval: Boolean(kioskId) && enabled ? 1500 : false,
+  })
+}
+
+export function useCreateStaffSession() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (payload: {
+      patient_name?: string
+      kiosk_id?: string
+      room_name?: string
+      initial_note?: string
+    }) => api.createStaffSession(payload),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["queue"] })
+      void qc.invalidateQueries({ queryKey: ["kiosks"] })
+    },
+  })
+}
+
+export function useBindSessionToKiosk() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      ticketNumber,
+      kioskId,
+    }: {
+      ticketNumber: string
+      kioskId: string
+    }) => api.bindSessionToKiosk(ticketNumber, kioskId),
+    onSuccess: (_data, vars) => {
+      void qc.invalidateQueries({ queryKey: ["queue"] })
+      void qc.invalidateQueries({ queryKey: ["kiosks"] })
+      void qc.invalidateQueries({ queryKey: ["kiosk-state", vars.kioskId] })
+      void qc.invalidateQueries({ queryKey: ["ticket-status", vars.ticketNumber] })
+    },
+  })
+}
+
+export function useClaimCase() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ ticketNumber, roomName }: { ticketNumber: string; roomName?: string }) =>
+      api.claimCase(ticketNumber, roomName),
+    onSuccess: (_data, vars) => {
+      void qc.invalidateQueries({ queryKey: ["queue"] })
+      void qc.invalidateQueries({ queryKey: ["ticket-status", vars.ticketNumber] })
+    },
+  })
+}
+
+export function useReleaseCase() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (ticketNumber: string) => api.releaseCase(ticketNumber),
+    onSuccess: (_data, ticketNumber) => {
+      void qc.invalidateQueries({ queryKey: ["queue"] })
+      void qc.invalidateQueries({ queryKey: ["ticket-status", ticketNumber] })
+    },
+  })
+}
+
+export function useReassignCase() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      ticketNumber,
+      targetStaffId,
+      roomName,
+      reason,
+    }: {
+      ticketNumber: string
+      targetStaffId: string
+      roomName?: string
+      reason?: string
+    }) => api.reassignCase(ticketNumber, targetStaffId, { roomName, reason }),
+    onSuccess: (_data, vars) => {
+      void qc.invalidateQueries({ queryKey: ["queue"] })
+      void qc.invalidateQueries({ queryKey: ["ticket-status", vars.ticketNumber] })
+    },
   })
 }
 
@@ -101,8 +251,9 @@ export function useAcknowledgeDoctorReply() {
       action: "understood" | "yes" | "no" | "need_help"
       note?: string
     }) => api.acknowledgeDoctorReply(ticketNumber, action, note),
-    onSuccess: () => {
+    onSuccess: (_data, vars) => {
       void qc.invalidateQueries({ queryKey: ["queue"] })
+      void qc.invalidateQueries({ queryKey: ["ticket-status", vars.ticketNumber] })
     },
   })
 }
@@ -129,8 +280,9 @@ export function useSendPatientMessage() {
         gloss_sequence,
         vsl_text,
       }),
-    onSuccess: () => {
+    onSuccess: (_data, vars) => {
       void qc.invalidateQueries({ queryKey: ["queue"] })
+      void qc.invalidateQueries({ queryKey: ["ticket-status", vars.ticketNumber] })
     },
   })
 }

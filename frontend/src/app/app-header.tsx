@@ -1,7 +1,7 @@
-import { ExternalLink, HandHeart, Moon, Stethoscope, Sun, UserCheck } from "lucide-react"
+import { ExternalLink, HandHeart, LogOut, Moon, Stethoscope, Sun, UserCheck } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { useQueue } from "@/hooks/use-signbridge"
+import { useQueue, useStaffAuth } from "@/hooks/use-signbridge"
 
 export type AppViewMode = "kiosk" | "reception"
 
@@ -18,7 +18,8 @@ export function AppHeader({
   isDark,
   onToggleTheme,
 }: AppHeaderProps) {
-  const queueQuery = useQueue()
+  const { staff, isAuthenticated, logout } = useStaffAuth()
+  const queueQuery = useQueue(mode === "reception" && isAuthenticated, "all")
 
   const queueCount = queueQuery.data?.total_cases ?? 0
 
@@ -57,12 +58,19 @@ export function AppHeader({
               <span>Dành cho Người Thăm Khám</span>
             </div>
           ) : (
-            // Màn tiếp nhận: Có hiển thị số ca chờ & nút mở Kiosk để kiểm thử/hỗ trợ người bệnh
+            // Màn tiếp nhận: Có hiển thị số ca chờ, nhân viên đang trực & nút mở Kiosk
             <div className="flex items-center gap-2">
-              <Badge variant={queueCount > 0 ? "default" : "secondary"} className="tabular-nums">
-                <Stethoscope className="size-3.5" aria-hidden />
-                <span>Hàng đợi: {queueCount} ca</span>
-              </Badge>
+              {isAuthenticated && staff && (
+                <>
+                  <Badge variant={queueCount > 0 ? "default" : "secondary"} className="tabular-nums">
+                    <Stethoscope className="size-3.5" aria-hidden />
+                    <span>Hàng đợi: {queueCount} ca</span>
+                  </Badge>
+                  <Badge variant="outline" className="hidden md:inline-flex">
+                    {staff.full_name} · {staff.default_room}
+                  </Badge>
+                </>
+              )}
               <Button
                 variant="outline"
                 size="sm"
@@ -73,6 +81,17 @@ export function AppHeader({
                 <ExternalLink />
                 Xem Màn Kiosk
               </Button>
+              {isAuthenticated && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={logout}
+                  title="Đăng xuất nhân viên tiếp nhận"
+                >
+                  <LogOut className="size-4" />
+                  <span className="hidden sm:inline">Đăng xuất</span>
+                </Button>
+              )}
             </div>
           )}
 

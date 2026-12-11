@@ -1,15 +1,22 @@
+import { clearAuthSession, getAuthToken } from "@/lib/auth-storage"
 import type {
+  AuthLoginResponse,
   CallStatus,
   ConfirmPayload,
   ConfirmResponse,
   DialogueMessage,
   DoctorReply,
   HealthResponse,
+  KioskDevice,
+  KioskStateResponse,
+  QueueCase,
   QueueResponse,
+  QueueScope,
   RecognizeResponse,
   SampleKeypointsResponse,
   SampleScenario,
   SemanticFrame,
+  StaffUser,
   TicketStatusResponse,
   VslPreviewResponse,
   VslSynthesizeResponse,
@@ -17,11 +24,39 @@ import type {
 
 const API_BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? ""
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, init)
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit & { auth?: boolean },
+): Promise<T> {
+  const { auth = false, ...fetchInit } = init ?? {}
+  const headers = new Headers(fetchInit.headers)
+  if (auth) {
+    const token = getAuthToken()
+    if (token) {
+      headers.set("Authorization", `Bearer ${token}`)
+    }
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...fetchInit,
+    headers,
+  })
+
   if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText)
-    throw new Error(detail || `HTTP ${res.status}`)
+    if (res.status === 401 && auth) {
+      clearAuthSession()
+    }
+    const raw = await res.text().catch(() => res.statusText)
+    let message = raw || `HTTP ${res.status}`
+    try {
+      const parsed = JSON.parse(raw) as { detail?: string }
+      if (parsed?.detail) {
+        message = parsed.detail
+      }
+    } catch {
+      // keep raw text
+    }
+    throw new Error(message)
   }
   return res.json() as Promise<T>
 }
@@ -73,8 +108,113 @@ export const api = {
     })
   },
 
-  getQueue(): Promise<QueueResponse> {
-    return requestJson<QueueResponse>("/api/queue")
+  loginStaff(username: string, password: string): Promise<AuthLoginResponse> {
+    return requestJson<AuthLoginResponse>("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    })
+  },
+
+  getMe(): Promise<{ staff: StaffUser }> {
+    return requestJson<{ staff: StaffUser }>("/api/auth/me", { auth: true })
+  },
+
+  getStaffList(): Promise<{ staff: StaffUser[] }> {
+    return requestJson<{ staff: StaffUser[] }>("/api/staff", { auth: true })
+  },
+
+  getKiosks(): Promise<{ kiosks: KioskDevice[] }> {
+    return requestJson<{ kiosks: KioskDevice[] }>("/api/kiosks", { auth: true })
+  },
+
+  getKioskState(kioskId: string): Promise<KioskStateResponse> {
+    return requestJson<KioskStateResponse>(
+      `/api/kiosks/${encodeURIComponent(kioskId)}/state`,
+    )
+  },
+
+  createStaffSession(payload: {
+    patient_name?: string
+    kiosk_id?: string
+    room_name?: string
+    initial_note?: string
+  }): Promise<{ success: boolean; case: QueueCase }> {
+    return requestJson<{ success: boolean; case: QueueCase }>("/api/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      auth: true,
+    })
+  },
+
+  bindSessionToKiosk(
+    ticketNumber: string,
+    kioskId: string,
+  ): Promise<{ success: boolean; case: QueueCase }> {
+    return requestJson<{ success: boolean; case: QueueCase }>(
+      `/api/queue/${encodeURIComponent(ticketNumber)}/bind-kiosk`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kiosk_id: kioskId }),
+        auth: true,
+      },
+    )
+  },
+
+  getQueue(scope: QueueScope = "all"): Promise<QueueResponse> {
+    return requestJson<QueueResponse>(
+      `/api/queue?scope=${encodeURIComponent(scope)}`,
+      { auth: true },
+    )
+  },
+
+  claimCase(
+    ticketNumber: string,
+    roomName?: string,
+  ): Promise<{ success: boolean; case: QueueCase }> {
+    return requestJson<{ success: boolean; case: QueueCase }>(
+      `/api/queue/${encodeURIComponent(ticketNumber)}/claim`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ room_name: roomName }),
+        auth: true,
+      },
+    )
+  },
+
+  releaseCase(
+    ticketNumber: string,
+  ): Promise<{ success: boolean; case: QueueCase }> {
+    return requestJson<{ success: boolean; case: QueueCase }>(
+      `/api/queue/${encodeURIComponent(ticketNumber)}/release`,
+      {
+        method: "POST",
+        auth: true,
+      },
+    )
+  },
+
+  reassignCase(
+    ticketNumber: string,
+    targetStaffId: string,
+    options?: { roomName?: string; reason?: string },
+  ): Promise<{ success: boolean; case: QueueCase }> {
+    return requestJson<{ success: boolean; case: QueueCase }>(
+      `/api/queue/${encodeURIComponent(ticketNumber)}/reassign`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_staff_id: targetStaffId,
+          room_name: options?.roomName,
+          reason: options?.reason,
+        }),
+        auth: true,
+      },
+    )
   },
 
   sendDoctorReply(
@@ -94,6 +234,7 @@ export const api = {
           override_glosses: options?.overrideGlosses,
           send_vsl: options?.sendVsl ?? true,
         }),
+        auth: true,
       },
     )
   },
@@ -139,6 +280,7 @@ export const api = {
       `/api/queue/${encodeURIComponent(ticketNumber)}/serve`,
       {
         method: "POST",
+        auth: true,
       },
     )
   },
@@ -153,6 +295,7 @@ export const api = {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled }),
+        auth: true,
       },
     )
   },
@@ -177,6 +320,7 @@ export const api = {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ room_name: roomName, mode }),
+        auth: true,
       },
     )
   },

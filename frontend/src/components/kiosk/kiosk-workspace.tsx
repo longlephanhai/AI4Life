@@ -1,6 +1,8 @@
 import * as React from "react"
-import { Languages, Video, X } from "lucide-react"
+import { HandHeart, Languages, Monitor, UserCheck, Video, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
+import { Dialog } from "@/components/ui/dialog"
+import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { CameraStage } from "@/components/kiosk/camera-stage"
 import { ConfirmationBanner } from "@/components/kiosk/confirmation-banner"
@@ -9,6 +11,12 @@ import { FallbackAssistantPanel } from "@/components/kiosk/fallback-assistant-pa
 import { RecognitionPanel } from "@/components/kiosk/recognition-panel"
 import { useToast } from "@/components/ui/toast"
 import { api } from "@/lib/api"
+import {
+  formatKioskLabel,
+  isKioskSetupMode,
+  resolveInitialKioskId,
+  saveKioskId,
+} from "@/lib/kiosk-identity"
 import {
   extractClausesFromRecognition,
   formatOodSuggestions,
@@ -20,11 +28,12 @@ import {
   useAcknowledgeDoctorReply,
   useConfirmCase,
   useConfirmOnTheWay,
+  useKioskState,
   useParseSemantic,
-  useQueue,
   useRecognizeVideo,
   useSampleKeypoints,
   useSendPatientMessage,
+  useTicketStatus,
 } from "@/hooks/use-signbridge"
 import type {
   RecognitionStatus,
@@ -34,7 +43,6 @@ import type {
 
 export function KioskWorkspace() {
   const { pushToast } = useToast()
-  const queueQuery = useQueue()
   const parseMutation = useParseSemantic()
   const recognizeMutation = useRecognizeVideo()
   const sampleKeypointsMutation = useSampleKeypoints()
@@ -64,7 +72,16 @@ export function KioskWorkspace() {
   const [fallbackMessage, setFallbackMessage] = React.useState<string | null>(null)
   const [frame, setFrame] = React.useState<SemanticFrame | null>(null)
   const [activeVideoName, setActiveVideoName] = React.useState<string | null>(null)
+  const [kioskId, setKioskId] = React.useState<string>(resolveInitialKioskId)
+  const [isSetupOpen, setIsSetupOpen] = React.useState<boolean>(isKioskSetupMode)
+  const [setupInput, setSetupInput] = React.useState<string>(kioskId)
+  const [boundTicket, setBoundTicket] = React.useState<string | null>(null)
+  const [boundStaffName, setBoundStaffName] = React.useState<string | null>(null)
+  const [boundPatientName, setBoundPatientName] = React.useState<string | null>(null)
   const [activeTicket, setActiveTicket] = React.useState<string | null>(null)
+  const [standaloneMode, setStandaloneMode] = React.useState(false)
+  const kioskStateQuery = useKioskState(kioskId, true)
+  const ticketStatusQuery = useTicketStatus(activeTicket)
   const [capturedClauses, setCapturedClauses] = React.useState<
     CapturedVslClause[]
   >([])
@@ -338,7 +355,9 @@ export function KioskWorkspace() {
     if (!frame || !translation) return
     confirmMutation.mutate(
       {
-        patient_name: "Bệnh nhân VSL",
+        ticket_number: boundTicket ?? undefined,
+        kiosk_id: kioskId,
+        patient_name: boundPatientName || "Bệnh nhân VSL",
         status: isManuallyEdited ? "edited" : "confirmed",
         confirmed_text: translation,
         gloss_sequence: glosses,
@@ -350,10 +369,13 @@ export function KioskWorkspace() {
       },
       {
         onSuccess: (res) => {
+          setBoundTicket(null)
+          setBoundStaffName(null)
+          setBoundPatientName(null)
           setActiveTicket(res.ticket_number)
           pushToast({
-            title: `Đã cấp số thứ tự ${res.ticket_number}`,
-            description: "Hồ sơ của bạn đã được chuyển tới Bàn Tiếp Nhận.",
+            title: `Đã gửi thông tin phiếu ${res.ticket_number}`,
+            description: "Hồ sơ của bạn đã được chuyển tới nhân viên tiếp nhận.",
             tone: "success",
           })
         },
@@ -429,7 +451,9 @@ export function KioskWorkspace() {
 
     confirmMutation.mutate(
       {
-        patient_name: "Bệnh nhân VSL (Cần hỗ trợ)",
+        ticket_number: boundTicket ?? undefined,
+        kiosk_id: kioskId,
+        patient_name: boundPatientName || "Bệnh nhân VSL (Cần hỗ trợ)",
         status: "need_help",
         confirmed_text:
           translation || "Tôi cần nhân viên y tế hoặc phiên dịch viên hỗ trợ trực tiếp.",
@@ -439,6 +463,9 @@ export function KioskWorkspace() {
       },
       {
         onSuccess: (res) => {
+          setBoundTicket(null)
+          setBoundStaffName(null)
+          setBoundPatientName(null)
           setActiveTicket(res.ticket_number)
           pushToast({
             title: `Đã gọi hỗ trợ — Mã phiếu ${res.ticket_number}`,
@@ -473,6 +500,10 @@ export function KioskWorkspace() {
   const resetKioskState = React.useCallback(
     (toastInfo?: { title: string; description: string; tone?: "default" | "success" }) => {
       setActiveTicket(null)
+      setBoundTicket(null)
+      setBoundStaffName(null)
+      setBoundPatientName(null)
+      setStandaloneMode(false)
       setIsManuallyEdited(false)
       setSamplePlaybackData(null)
       setGlosses([])
@@ -504,56 +535,88 @@ export function KioskWorkspace() {
     resetKioskState()
   }
 
-  const activeCase = React.useMemo(
-    () =>
-      activeTicket
-        ? queueQuery.data?.cases.find((c) => c.ticket_number === activeTicket) ??
-          null
-        : null,
-    [activeTicket, queueQuery.data?.cases],
-  )
+  const activeCase = ticketStatusQuery.data ?? null
 
   const seenActiveTicketInQueueRef = React.useRef<string | null>(null)
+  const lastKioskServerTicketRef = React.useRef<string | null>(null)
+
+  React.useEffect(() => {
+    const state = kioskStateQuery.data
+    if (!state) return
+    const serverTicket = state.active_ticket ?? null
+    const session = state.active_session ?? null
+
+    if (serverTicket && session) {
+      lastKioskServerTicketRef.current = serverTicket
+      if (session.status === "awaiting_intake") {
+        if (boundTicket !== serverTicket) {
+          setActiveTicket(null)
+          setBoundTicket(serverTicket)
+          setBoundStaffName(session.assigned_staff_name ?? null)
+          setBoundPatientName(session.patient_name ?? null)
+          setTranslation("")
+          setGlosses([])
+          setVslText(null)
+          setFrame(null)
+          setCapturedClauses([])
+          setForceShowFallback(false)
+          pushToast({
+            title: `Phiên #${serverTicket} đã sẵn sàng`,
+            description: `${session.assigned_staff_name || "Nhân viên tiếp nhận"} vừa mở phiên cho bạn trên màn hình này.`,
+            tone: "success",
+          })
+        }
+      } else {
+        setBoundTicket(null)
+        setBoundStaffName(null)
+        setBoundPatientName(null)
+        if (activeTicket !== serverTicket) {
+          setActiveTicket(serverTicket)
+        }
+      }
+      return
+    }
+
+    if (!serverTicket && lastKioskServerTicketRef.current) {
+      const prevTicket = lastKioskServerTicketRef.current
+      lastKioskServerTicketRef.current = null
+      if (boundTicket === prevTicket || activeTicket === prevTicket) {
+        resetKioskState({
+          title: `Đã kết thúc phiên #${prevTicket} trên ${kioskId}`,
+          description: "Màn hình đã trở về trạng thái sẵn sàng cho lượt tiếp theo.",
+          tone: "success",
+        })
+      }
+    }
+  }, [kioskStateQuery.data, boundTicket, activeTicket, kioskId, pushToast, resetKioskState])
 
   React.useEffect(() => {
     if (!activeTicket) {
       seenActiveTicketInQueueRef.current = null
       return
     }
-    if (activeCase) {
+    if (!activeCase) return
+
+    const isServed =
+      activeCase.call_status === "served" ||
+      activeCase.session_status === "served"
+
+    if (!isServed) {
       seenActiveTicketInQueueRef.current = activeTicket
       return
     }
-    if (!queueQuery.isSuccess) return
 
-    const isServed = Boolean(
-      queueQuery.data?.served_tickets?.includes(activeTicket.toUpperCase()),
-    )
-    const disappearedAfterSeen =
-      seenActiveTicketInQueueRef.current === activeTicket
+    const finishedTicket = activeTicket
+    seenActiveTicketInQueueRef.current = null
+    resetKioskState({
+      title: `Đã hoàn tất tiếp nhận phiếu ${finishedTicket}`,
+      description:
+        "Màn hình Kiosk đã tự động quay về trang bắt đầu để đón người tiếp theo.",
+      tone: "success",
+    })
+  }, [activeTicket, activeCase, resetKioskState])
 
-    if (isServed || disappearedAfterSeen) {
-      const finishedTicket = activeTicket
-      seenActiveTicketInQueueRef.current = null
-      resetKioskState({
-        title: `Đã hoàn tất tiếp nhận phiếu ${finishedTicket}`,
-        description:
-          "Màn hình Kiosk đã tự động quay về trang bắt đầu để đón người tiếp theo.",
-        tone: "success",
-      })
-    }
-  }, [
-    activeTicket,
-    activeCase,
-    queueQuery.isSuccess,
-    queueQuery.data?.served_tickets,
-    resetKioskState,
-  ])
-
-  const doctorReply =
-    activeCase?.doctor_reply ??
-    (activeTicket ? queueQuery.data?.doctor_replies?.[activeTicket] : undefined) ??
-    null
+  const doctorReply = activeCase?.doctor_reply ?? null
 
   const handleSendDialogueMessage = (payload: {
     text: string
@@ -619,13 +682,150 @@ export function KioskWorkspace() {
           </span>
         </button>
       </div>
+
+      {!activeTicket && boundTicket && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/40 bg-primary/10 px-4 py-3 text-sm">
+          <div className="flex items-center gap-2.5">
+            <UserCheck className="size-4 shrink-0 text-primary" aria-hidden />
+            <span>
+              Phiên <strong>#{boundTicket}</strong>
+              {boundPatientName && boundPatientName !== "Bệnh nhân VSL"
+                ? ` (${boundPatientName})`
+                : ""}{" "}
+              đã được mở bởi <strong>{boundStaffName || "Nhân viên tiếp nhận"}</strong> — Mời bạn thực hiện ký hiệu VSL hoặc chạm chọn thông tin bên dưới.
+            </span>
+          </div>
+          <Badge variant="accent">Đã ghép quầy {kioskId}</Badge>
+        </div>
+      )}
+      {/* Chế độ cấu hình ẩn (/kiosk?setup=1) dành riêng cho kỹ thuật viên cài đặt máy mới */}
+      <Dialog
+        open={isSetupOpen}
+        onOpenChange={setIsSetupOpen}
+        title="Cấu hình mã màn hình bệnh nhân"
+        description="Chọn hoặc nhập mã quầy/phòng cố định cho thiết bị này. Chỉ dùng một lần khi lắp đặt máy."
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            const saved = saveKioskId(setupInput)
+            lastKioskServerTicketRef.current = null
+            setBoundTicket(null)
+            setKioskId(saved)
+            setIsSetupOpen(false)
+            window.history.replaceState({}, "", `/kiosk?kiosk=${encodeURIComponent(saved)}`)
+            pushToast({
+              title: `Đã gán thiết bị này cho ${saved}`,
+              description: "Màn hình đã lưu cấu hình và sẵn sàng nhận phiên từ quầy tương ứng.",
+              tone: "success",
+            })
+          }}
+          className="space-y-4"
+        >
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            {[
+              { id: "MAY-1", label: "Máy 1 (Quầy 1)" },
+              { id: "MAY-2", label: "Máy 2 (Quầy 2)" },
+              { id: "MAY-3", label: "Máy 3 (Nội 1)" },
+            ].map((preset) => (
+              <Button
+                key={preset.id}
+                type="button"
+                variant={setupInput.toUpperCase() === preset.id ? "default" : "outline"}
+                size="sm"
+                onClick={() => setSetupInput(preset.id)}
+                className="justify-center"
+              >
+                {preset.label}
+              </Button>
+            ))}
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+              Mã thiết bị / phòng
+            </label>
+            <input
+              type="text"
+              value={setupInput}
+              onChange={(e) => setSetupInput(e.target.value)}
+              placeholder="VD: MAY-1 hoặc MAY-2"
+              className="h-10 w-full rounded-md border bg-background px-3 text-sm uppercase focus:ring-2 focus:ring-ring focus:outline-none"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button type="button" variant="ghost" onClick={() => setIsSetupOpen(false)}>
+              Đóng
+            </Button>
+            <Button type="submit" disabled={!setupInput.trim()}>
+              Lưu cấu hình màn hình
+            </Button>
+          </div>
+        </form>
+      </Dialog>
+
+      {/*
+        =========================================================================
+        TRẠNG THÁI 0: MÀN HÌNH CHỜ ĐÓN TIẾP (CHƯA CÓ PHIÊN TỪ NHÂN VIÊN)
+        =========================================================================
+      */}
+      {!activeTicket && !boundTicket && !standaloneMode && (
+        <Card className="mx-auto my-6 flex w-full max-w-2xl flex-col items-center gap-5 p-8 text-center sm:p-12">
+          <div className="relative flex size-16 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+            <HandHeart className="size-8" aria-hidden />
+            <span className="absolute -top-1 -right-1 flex size-3.5">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+              <span className="relative inline-flex size-3.5 rounded-full bg-emerald-500" />
+            </span>
+          </div>
+
+          <div className="space-y-2">
+            <Badge variant="accent" className="text-xs">
+              Màn hình bệnh nhân · {formatKioskLabel(kioskId)}
+            </Badge>
+            <h2 className="font-display text-2xl font-bold tracking-tight sm:text-3xl">
+              Xin chào! Màn hình đang sẵn sàng
+            </h2>
+            <p className="text-sm text-muted-foreground sm:text-base">
+              Vui lòng chờ nhân viên tiếp nhận mở phiên giao tiếp — Camera và bảng ngôn ngữ ký hiệu sẽ tự động hiển thị ngay khi bắt đầu.
+            </p>
+            {showVslOrder && (
+              <p className="pt-1 text-xs font-semibold text-primary">
+                Ngữ pháp VSL: Xin chào · Chờ nhân viên · Mở phiên giao tiếp
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-center gap-2 rounded-xl border bg-muted/40 px-4 py-2.5 text-xs text-muted-foreground">
+            <Monitor className="size-4 text-primary" aria-hidden />
+            <span>
+              Trạng thái:{" "}
+              <strong className="text-foreground">
+                {kioskStateQuery.isError
+                  ? "Đang kết nối lại máy chủ..."
+                  : `Đã kết nối (${formatKioskLabel(kioskId)}) — Chờ lệnh từ Bàn Tiếp Nhận`}
+              </strong>
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setStandaloneMode(true)}
+            className="cursor-pointer text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+          >
+            Hoặc mở chế độ tự khai báo độc lập (không cần quầy tạo phiên trước)
+          </button>
+        </Card>
+      )}
+
       {/* 
         =========================================================================
-        TRẠNG THÁI 1: BÀN KHAI BÁO LIỀN MẠCH (KHI CHƯA CÓ VÉ activeTicket === null)
+        TRẠNG THÁI 1: BÀN KHAI BÁO LIỀN MẠCH (KHI ĐÃ CÓ PHIÊN HOẶC CHẾ ĐỘ ĐỘC LẬP)
         Phương thức 1 (Ký hiệu) là trung tâm. Chỉ khi nào không được mới mở 5 PA dự phòng!
         ========================================================================= 
       */}
-      {!activeTicket && (
+      {!activeTicket && (boundTicket || standaloneMode) && (
         <div className="flex flex-col gap-6">
           <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
             {/* Cột trái: Phương thức 1 — Camera & Ký hiệu VSL */}
@@ -857,6 +1057,7 @@ export function KioskWorkspace() {
           qrPassEnabled={activeCase?.qr_pass_enabled ?? false}
           callStatus={activeCase?.call_status}
           assignedRoom={activeCase?.assigned_room}
+          assignedStaffName={activeCase?.assigned_staff_name}
           callVslText={activeCase?.call_vsl_text}
           showVslOrder={showVslOrder}
           isAcking={ackMutation.isPending}

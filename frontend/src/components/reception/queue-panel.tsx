@@ -1,13 +1,19 @@
-import { ListOrdered, RefreshCw } from "lucide-react"
+import { ListOrdered, Lock, RefreshCw, UserCheck, UserPlus } from "lucide-react"
 import { AsyncList } from "@/components/ui/async-list"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import type { QueueCase } from "@/lib/types"
+import type { QueueCase, QueueScope } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
 interface QueuePanelProps {
   cases: QueueCase[] | undefined
+  allCasesCount?: number
+  mineCount?: number
+  unassignedCount?: number
+  scope: QueueScope
+  onScopeChange: (scope: QueueScope) => void
+  currentStaffId: string
   isLoading: boolean
   error: unknown
   selectedTicket: string | null
@@ -18,6 +24,12 @@ interface QueuePanelProps {
 
 export function QueuePanel({
   cases,
+  allCasesCount = 0,
+  mineCount = 0,
+  unassignedCount = 0,
+  scope,
+  onScopeChange,
+  currentStaffId,
   isLoading,
   error,
   selectedTicket,
@@ -25,6 +37,12 @@ export function QueuePanel({
   onRefresh,
   onSwitchToKiosk,
 }: QueuePanelProps) {
+  const tabs: { key: QueueScope; label: string; count: number }[] = [
+    { key: "all", label: "Tất cả", count: allCasesCount },
+    { key: "unassigned", label: "Chờ nhận", count: unassignedCount },
+    { key: "mine", label: "Ca của tôi", count: mineCount },
+  ]
+
   return (
     <Card className="flex flex-col gap-4 p-6">
       <div className="flex items-center justify-between border-b pb-3">
@@ -42,23 +60,66 @@ export function QueuePanel({
         </Button>
       </div>
 
+      <div className="grid grid-cols-3 gap-1.5 rounded-lg border bg-muted/40 p-1">
+        {tabs.map((tab) => {
+          const active = scope === tab.key
+          return (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => onScopeChange(tab.key)}
+              className={cn(
+                "flex cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-semibold transition-colors",
+                active
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <span>{tab.label}</span>
+              <span
+                className={cn(
+                  "rounded-full px-1.5 py-0.5 text-[10px] tabular-nums",
+                  active ? "bg-primary/15 text-primary" : "bg-muted text-muted-foreground",
+                )}
+              >
+                {tab.count}
+              </span>
+            </button>
+          )
+        })}
+      </div>
+
       <AsyncList
         items={cases}
         isLoading={isLoading}
         error={error}
         onRetry={onRefresh}
         getKey={(c) => c.ticket_number}
-        emptyTitle="Hàng đợi tiếp nhận hiện đang trống"
-        emptyDescription="Ca khai báo từ Kiosk Người thăm khám sẽ tự động hiển thị tại đây theo thời gian thực."
+        emptyTitle={
+          scope === "mine"
+            ? "Bạn chưa nhận ca nào"
+            : scope === "unassigned"
+              ? "Không có ca nào đang chờ nhận"
+              : "Hàng đợi tiếp nhận hiện đang trống"
+        }
+        emptyDescription={
+          scope === "all"
+            ? "Ca khai báo từ Kiosk Người thăm khám sẽ tự động hiển thị tại đây theo thời gian thực."
+            : "Chuyển sang tab 'Tất cả' hoặc 'Chờ nhận' để xem các ca khác."
+        }
         emptyAction={
-          <Button variant="outline" size="sm" onClick={onSwitchToKiosk}>
-            Mở Kiosk Người thăm khám để gửi ca mẫu
-          </Button>
+          scope === "all" ? (
+            <Button variant="outline" size="sm" onClick={onSwitchToKiosk}>
+              Mở Kiosk Người thăm khám để gửi ca mẫu
+            </Button>
+          ) : undefined
         }
         className="max-h-140 overflow-y-auto overscroll-contain pr-1"
         renderItem={(item) => {
           const isEmergency = item.semantic_frame.intent === "emergency"
           const isSelected = item.ticket_number === selectedTicket
+          const isUnassigned = !item.assigned_staff_id
+          const isMine = item.assigned_staff_id === currentStaffId
           return (
             <button
               type="button"
@@ -90,6 +151,22 @@ export function QueuePanel({
 
               <div className="flex flex-wrap items-center gap-1.5">
                 {isEmergency && <Badge variant="destructive">Cấp cứu đỏ</Badge>}
+                {isUnassigned ? (
+                  <Badge variant="warning" className="gap-1">
+                    <UserPlus className="size-3" />
+                    Chưa có người nhận
+                  </Badge>
+                ) : isMine ? (
+                  <Badge variant="accent" className="gap-1">
+                    <UserCheck className="size-3" />
+                    Tôi đang tiếp nhận
+                  </Badge>
+                ) : (
+                  <Badge variant="secondary" className="gap-1">
+                    <Lock className="size-3" />
+                    {item.assigned_staff_name || "Nhân viên khác"}
+                  </Badge>
+                )}
                 {item.qr_pass_enabled && (
                   <Badge variant="accent">Đã bật QR chờ</Badge>
                 )}
@@ -108,13 +185,18 @@ export function QueuePanel({
                     Báo chuẩn bị: {item.assigned_room || "Phòng khám"}
                   </Badge>
                 )}
+                {item.status === "awaiting_intake" && (
+                  <Badge variant="warning">
+                    Chờ BN khai báo{item.kiosk_id ? ` (${item.kiosk_id})` : ""}
+                  </Badge>
+                )}
                 {item.status === "need_help" && (
                   <Badge variant="warning">Cần hỗ trợ trực tiếp</Badge>
                 )}
                 {item.doctor_reply ? (
                   <Badge variant="success">Đã hướng dẫn</Badge>
                 ) : (
-                  <Badge variant="outline">Chờ tiếp nhận xử lý</Badge>
+                  <Badge variant="outline">Chờ hướng dẫn</Badge>
                 )}
               </div>
             </button>

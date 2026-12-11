@@ -46,6 +46,7 @@ interface DialogueSessionProps {
   qrPassEnabled?: boolean
   callStatus?: CallStatus
   assignedRoom?: string | null
+  assignedStaffName?: string | null
   callVslText?: string | null
   showVslOrder?: boolean
   isAcking: boolean
@@ -74,6 +75,7 @@ export function DialogueSession({
   qrPassEnabled = false,
   callStatus = "waiting",
   assignedRoom = null,
+  assignedStaffName = null,
   callVslText = null,
   showVslOrder = true,
   isAcking,
@@ -356,6 +358,11 @@ export function DialogueSession({
               <Badge variant="success" className="hidden text-[10px] font-bold sm:inline-flex">
                 ĐANG ĐỐI THOẠI
               </Badge>
+              {assignedStaffName && (
+                <Badge variant="outline" className="hidden text-[10px] font-semibold md:inline-flex">
+                  Phụ trách: {assignedStaffName}
+                </Badge>
+              )}
             </div>
             <p className="hidden truncate text-xs text-muted-foreground lg:block">
               Xem câu hỏi của nhân viên y tế ở bên trái và phản hồi ngay ở bên phải.

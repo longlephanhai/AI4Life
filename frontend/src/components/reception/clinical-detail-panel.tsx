@@ -1,6 +1,7 @@
 import * as React from "react"
 import {
   AlertTriangle,
+  ArrowLeftRight,
   ArrowRightCircle,
   BellRing,
   Check,
@@ -14,11 +15,16 @@ import {
   Hand,
   HeartPulse,
   HelpCircle,
+  Lock,
   MessageSquarePlus,
+  Monitor,
   Plus,
   QrCode,
+  RotateCcw,
   Send,
   Siren,
+  UserCheck,
+  UserPlus,
   Vibrate,
   X,
 } from "lucide-react"
@@ -32,7 +38,8 @@ import {
   useSynthesizeVsl,
   useVslGlosses,
 } from "@/hooks/use-signbridge"
-import type { QueueCase, VslSynthesizeResponse } from "@/lib/types"
+import { formatKioskLabel } from "@/lib/kiosk-identity"
+import type { QueueCase, StaffUser, VslSynthesizeResponse } from "@/lib/types"
 
 const DEFAULT_ROOM_OPTIONS = [
   "Phòng Tiếp Nhận 1",
@@ -104,10 +111,22 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 
 interface ClinicalDetailPanelProps {
   selectedCase: QueueCase | null
+  currentStaff: StaffUser
+  staffList: StaffUser[]
+  pairedKioskId: string
+  hasOtherActiveCase?: boolean
+  isClaiming: boolean
+  isReleasing: boolean
+  isReassigning: boolean
+  isBindingKiosk: boolean
   isReplying: boolean
   isTogglingQrPass: boolean
   isCalling: boolean
   isServing: boolean
+  onClaimCase: (ticketNumber: string) => void
+  onReleaseCase: (ticketNumber: string) => void
+  onReassignCase: (ticketNumber: string, targetStaffId: string) => void
+  onBindToKiosk: (ticketNumber: string, kioskId: string) => void
   onSendQuickReply: (
     ticketNumber: string,
     message: string,
@@ -124,10 +143,22 @@ interface ClinicalDetailPanelProps {
 
 export function ClinicalDetailPanel({
   selectedCase,
+  currentStaff,
+  staffList,
+  pairedKioskId,
+  hasOtherActiveCase = false,
+  isClaiming,
+  isReleasing,
+  isReassigning,
+  isBindingKiosk,
   isReplying,
   isTogglingQrPass,
   isCalling,
   isServing,
+  onClaimCase,
+  onReleaseCase,
+  onReassignCase,
+  onBindToKiosk,
   onSendQuickReply,
   onToggleQrPass,
   onCallPatient,
@@ -149,6 +180,7 @@ export function ClinicalDetailPanel({
     React.useState<VslSynthesizeResponse | null>(null)
   const [selectedRoom, setSelectedRoom] = React.useState("Phòng Tiếp Nhận 1")
   const [elapsedSinceCallSec, setElapsedSinceCallSec] = React.useState(0)
+  const [reassignTargetId, setReassignTargetId] = React.useState("")
 
   const glossListQuery = useVslGlosses()
   const previewVslMutation = usePreviewVsl()
@@ -331,6 +363,16 @@ export function ClinicalDetailPanel({
   const isCopiedHis = copiedTicket === selectedCase.ticket_number
   const activeReply = selectedCase.doctor_reply
   const patientAck = activeReply?.patient_ack
+  const isUnassigned = !selectedCase.assigned_staff_id
+  const isOwnedByMe = selectedCase.assigned_staff_id === currentStaff.id
+  const isLockedByOther =
+    Boolean(selectedCase.assigned_staff_id) &&
+    !isOwnedByMe &&
+    currentStaff.role !== "admin"
+  const canOperate = !isLockedByOther
+  const otherStaffOptions = staffList.filter(
+    (s) => s.id !== selectedCase.assigned_staff_id,
+  )
 
   return (
     <Card className="flex flex-col justify-between gap-6 p-6">
@@ -363,11 +405,151 @@ export function ClinicalDetailPanel({
               variant="success"
               size="sm"
               loading={isServing}
+              disabled={!canOperate}
               onClick={() => onServeCase(selectedCase.ticket_number)}
             >
               <Check />
               Hoàn thành tiếp nhận
             </Button>
+          </div>
+        </div>
+
+        {/* THANH PHÂN CÔNG NGƯỜI TIẾP NHẬN (CHỐNG XUNG ĐỘT NHIỀU QUẦY) */}
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 ${
+            isUnassigned
+              ? "border-amber-500/40 bg-amber-500/10"
+              : isLockedByOther
+                ? "border-destructive/40 bg-destructive/10"
+                : "border-primary/30 bg-primary/5"
+          }`}
+        >
+          <div className="flex items-center gap-2.5 text-xs">
+            {isUnassigned ? (
+              <>
+                <UserPlus className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div>
+                  <p className="font-semibold text-foreground">
+                    Ca này chưa có nhân viên tiếp nhận
+                  </p>
+                  <p className="text-muted-foreground">
+                    Bấm "Nhận tiếp nhận" để khóa ca cho riêng bạn (hoặc gửi phản hồi để tự nhận).
+                  </p>
+                </div>
+              </>
+            ) : isLockedByOther ? (
+              <>
+                <Lock className="size-4 shrink-0 text-destructive" />
+                <div>
+                  <p className="font-semibold text-destructive">
+                    Đang được phụ trách bởi {selectedCase.assigned_staff_name}
+                    {selectedCase.assigned_room ? ` (${selectedCase.assigned_room})` : ""}
+                  </p>
+                  <p className="text-muted-foreground">
+                    Chế độ chỉ xem để tránh 2 nhân viên trả lời trùng cùng 1 bệnh nhân.
+                  </p>
+                </div>
+              </>
+            ) : (
+              <>
+                <UserCheck className="size-4 shrink-0 text-primary" />
+                <div>
+                  <p className="font-semibold text-foreground">
+                    {isOwnedByMe
+                      ? `Bạn đang tiếp nhận ca này (${currentStaff.default_room})`
+                      : `Đang tiếp nhận: ${selectedCase.assigned_staff_name}`}
+                  </p>
+                  <p className="text-muted-foreground">
+                    Mọi thao tác trả lời &amp; gọi lượt được gắn mã nhân viên của bạn.
+                  </p>
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {isUnassigned && (
+              <Button
+                type="button"
+                size="sm"
+                loading={isClaiming}
+                disabled={hasOtherActiveCase}
+                title={
+                  hasOtherActiveCase
+                    ? "Bạn đang có ca chưa hoàn thành — hãy hoàn thành hoặc chuyển ca trước"
+                    : undefined
+                }
+                onClick={() => onClaimCase(selectedCase.ticket_number)}
+                className="gap-1.5 font-semibold"
+              >
+                <UserPlus className="size-3.5" />
+                {hasOtherActiveCase ? "Hoàn thành ca hiện tại trước" : "Nhận tiếp nhận"}
+              </Button>
+            )}
+
+            {!isUnassigned && canOperate && (
+              <>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={selectedCase.kiosk_id === pairedKioskId ? "secondary" : "outline"}
+                  loading={isBindingKiosk}
+                  onClick={() => onBindToKiosk(selectedCase.ticket_number, pairedKioskId)}
+                  className="h-8 gap-1 text-xs"
+                  title={`Hiển thị phiên #${selectedCase.ticket_number} lên màn hình bệnh nhân ${pairedKioskId}`}
+                >
+                  <Monitor className="size-3.5" />
+                  {selectedCase.kiosk_id === pairedKioskId
+                    ? `Đang hiện trên ${formatKioskLabel(pairedKioskId)}`
+                    : `Đưa lên ${formatKioskLabel(pairedKioskId)}`}
+                </Button>
+
+                {otherStaffOptions.length > 0 && (
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={reassignTargetId}
+                      onChange={(e) => setReassignTargetId(e.target.value)}
+                      className="h-8 rounded-md border bg-background px-2 text-xs focus:ring-2 focus:ring-ring focus:outline-none"
+                    >
+                      <option value="">Chọn người chuyển ca...</option>
+                      {otherStaffOptions.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.full_name} ({s.default_room})
+                        </option>
+                      ))}
+                    </select>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      loading={isReassigning}
+                      disabled={!reassignTargetId}
+                      onClick={() => {
+                        if (!reassignTargetId) return
+                        onReassignCase(selectedCase.ticket_number, reassignTargetId)
+                        setReassignTargetId("")
+                      }}
+                      className="h-8 gap-1 text-xs"
+                    >
+                      <ArrowLeftRight className="size-3.5" />
+                      Chuyển ca
+                    </Button>
+                  </div>
+                )}
+
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  loading={isReleasing}
+                  onClick={() => onReleaseCase(selectedCase.ticket_number)}
+                  className="h-8 gap-1 text-xs"
+                >
+                  <RotateCcw className="size-3.5" />
+                  Trả lại hàng đợi
+                </Button>
+              </>
+            )}
           </div>
         </div>
 
@@ -434,6 +616,7 @@ export function ClinicalDetailPanel({
               size="sm"
               variant={selectedCase.qr_pass_enabled ? "success" : "outline"}
               loading={isTogglingQrPass}
+              disabled={!canOperate}
               onClick={() =>
                 onToggleQrPass(
                   selectedCase.ticket_number,
@@ -468,7 +651,7 @@ export function ClinicalDetailPanel({
               type="button"
               size="sm"
               variant="outline"
-              disabled={isCalling || !selectedRoom.trim()}
+              disabled={!canOperate || isCalling || !selectedRoom.trim()}
               onClick={() =>
                 onCallPatient(
                   selectedCase.ticket_number,
@@ -487,7 +670,7 @@ export function ClinicalDetailPanel({
               size="sm"
               variant="default"
               loading={isCalling}
-              disabled={!selectedRoom.trim()}
+              disabled={!canOperate || !selectedRoom.trim()}
               onClick={() =>
                 onCallPatient(
                   selectedCase.ticket_number,
@@ -665,7 +848,7 @@ export function ClinicalDetailPanel({
                   type="button"
                   variant={isSelected ? "default" : "secondary"}
                   size="sm"
-                  disabled={isReplying}
+                  disabled={!canOperate || isReplying}
                   onClick={() => setCustomReply(reply)}
                   className="text-xs gap-1.5"
                 >
@@ -692,9 +875,14 @@ export function ClinicalDetailPanel({
           <input
             type="text"
             value={customReply}
+            disabled={!canOperate}
             onChange={(e) => setCustomReply(e.target.value)}
-            placeholder="Chọn mẫu trên hoặc gõ câu hỏi / hướng dẫn cho người thăm khám..."
-            className="h-10 w-full rounded-md border bg-background px-3 text-sm focus:ring-2 focus:ring-ring focus:outline-none"
+            placeholder={
+              canOperate
+                ? "Chọn mẫu trên hoặc gõ câu hỏi / hướng dẫn cho người thăm khám..."
+                : "Ca này đang do nhân viên khác tiếp nhận (chế độ chỉ xem)..."
+            }
+            className="h-10 w-full rounded-md border bg-background px-3 text-sm focus:ring-2 focus:ring-ring focus:outline-none disabled:opacity-60"
           />
 
           {customReply.trim() && (
@@ -805,7 +993,7 @@ export function ClinicalDetailPanel({
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={isReplying}
+                  disabled={!canOperate || isReplying}
                   onClick={() => handleConfirmSend(false)}
                   className="text-xs"
                 >
@@ -816,7 +1004,7 @@ export function ClinicalDetailPanel({
                   size="sm"
                   variant="success"
                   loading={isReplying}
-                  disabled={!customReply.trim() || draftGlosses.length === 0}
+                  disabled={!canOperate || !customReply.trim() || draftGlosses.length === 0}
                   className="gap-1.5 font-semibold"
                 >
                   <CheckCircle2 className="size-4" />
