@@ -3,6 +3,7 @@ const { spawn } = require("node:child_process")
 const fs = require("node:fs")
 const http = require("node:http")
 const net = require("node:net")
+const os = require("node:os")
 const path = require("node:path")
 
 const REPO_ROOT = path.resolve(__dirname, "..")
@@ -10,8 +11,38 @@ const BACKEND_DIR = path.join(REPO_ROOT, "backend")
 const FRONTEND_DIST_DIR = path.join(REPO_ROOT, "frontend", "dist")
 const PRELOAD_PATH = path.join(__dirname, "preload.cjs")
 
+function resolveDesktopMode() {
+  const modeArg = process.argv.find((arg) => arg.startsWith("--mode="))
+  const raw = (modeArg ? modeArg.slice("--mode=".length) : process.env.SIGNBRIDGE_MODE || "")
+    .trim()
+    .toLowerCase()
+  if (raw === "reception" || raw === "staff") return "reception"
+  if (raw === "kiosk" || raw === "patient") return "kiosk"
+  if (raw === "demo4" || process.env.SIGNBRIDGE_DEMO_MULTI === "1") return "demo4"
+  return "unified"
+}
+
+function resolveInitialKioskId() {
+  const kioskArg = process.argv.find((arg) => arg.startsWith("--kiosk="))
+  const raw = kioskArg ? kioskArg.slice("--kiosk=".length) : process.env.SIGNBRIDGE_KIOSK_ID || "MAY-1"
+  return (raw || "MAY-1").trim().toUpperCase()
+}
+
 const DEFAULT_PORT = Number(process.env.SIGNBRIDGE_PORT || 8000)
-const INITIAL_KIOSK_ID = (process.env.SIGNBRIDGE_KIOSK_ID || "MAY-1").trim().toUpperCase()
+const DESKTOP_MODE = resolveDesktopMode()
+const INITIAL_KIOSK_ID = resolveInitialKioskId()
+const BACKEND_LOCK_PATH = path.join(os.tmpdir(), `signbridge-backend-${DEFAULT_PORT}.lock`)
+
+if (DESKTOP_MODE === "reception") {
+  app.setPath("userData", path.join(app.getPath("appData"), "signbridge-desktop-reception"))
+} else if (DESKTOP_MODE === "kiosk") {
+  app.setPath(
+    "userData",
+    path.join(app.getPath("appData"), `signbridge-desktop-kiosk-${INITIAL_KIOSK_ID.toLowerCase()}`),
+  )
+} else if (DESKTOP_MODE === "demo4") {
+  app.setPath("userData", path.join(app.getPath("appData"), "signbridge-desktop-demo4"))
+}
 
 let backendProc = null
 let backendBaseUrl = `http://127.0.0.1:${DEFAULT_PORT}`
@@ -89,60 +120,146 @@ function resolvePythonCommand() {
   }
 }
 
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM")
+  }
+}
+
+function tryAcquireBackendLock() {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      fs.writeFileSync(
+        BACKEND_LOCK_PATH,
+        JSON.stringify({ pid: process.pid, startedAt: Date.now() }),
+        { flag: "wx" },
+      )
+      return true
+    } catch (err) {
+      if (!err || err.code !== "EEXIST") return false
+      try {
+        const raw = fs.readFileSync(BACKEND_LOCK_PATH, "utf-8")
+        const parsed = JSON.parse(raw)
+        const expired = Date.now() - Number(parsed.startedAt || 0) > 60000
+        if (!isProcessAlive(parsed.pid) || expired) {
+          fs.unlinkSync(BACKEND_LOCK_PATH)
+          continue
+        }
+      } catch {
+        try {
+          fs.unlinkSync(BACKEND_LOCK_PATH)
+          continue
+        } catch {
+          return false
+        }
+      }
+      return false
+    }
+  }
+  return false
+}
+
+function releaseBackendLock() {
+  try {
+    const raw = fs.readFileSync(BACKEND_LOCK_PATH, "utf-8")
+    const parsed = JSON.parse(raw)
+    if (parsed && parsed.pid === process.pid) {
+      fs.unlinkSync(BACKEND_LOCK_PATH)
+    }
+  } catch {
+    // ignore
+  }
+}
+
 async function ensureBackendRunning() {
   if (await checkHealth(DEFAULT_PORT)) {
     backendBaseUrl = `http://127.0.0.1:${DEFAULT_PORT}`
     return
   }
 
-  const port = await findAvailablePort(DEFAULT_PORT)
-  backendBaseUrl = `http://127.0.0.1:${port}`
-
-  const { cmd, argsPrefix } = resolvePythonCommand()
-  const logs = []
-
-  backendProc = spawn(
-    cmd,
-    [...argsPrefix, "main:app", "--host", "127.0.0.1", "--port", String(port)],
-    {
-      cwd: BACKEND_DIR,
-      env: {
-        ...process.env,
-        PYTHONUNBUFFERED: "1",
-        SIGNBRIDGE_FRONTEND_DIST: FRONTEND_DIST_DIR,
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  )
-
-  const captureLog = (chunk) => {
-    const text = chunk.toString("utf-8")
-    logs.push(text)
-    if (logs.length > 80) logs.shift()
-    process.stdout.write(`[backend] ${text}`)
-  }
-
-  backendProc.stdout?.on("data", captureLog)
-  backendProc.stderr?.on("data", captureLog)
-
-  let earlyExit = null
-  backendProc.once("exit", (code, signal) => {
-    earlyExit = `code=${code} signal=${signal}`
-    backendProc = null
-  })
-
-  const deadline = Date.now() + 45000
-  while (Date.now() < deadline) {
-    if (earlyExit) {
-      throw new Error(`Backend thoát sớm (${earlyExit}).\n\n${logs.slice(-15).join("")}`)
+  let hasLock = tryAcquireBackendLock()
+  if (!hasLock) {
+    const waitDeadline = Date.now() + 45000
+    while (Date.now() < waitDeadline) {
+      if (await checkHealth(DEFAULT_PORT)) {
+        backendBaseUrl = `http://127.0.0.1:${DEFAULT_PORT}`
+        return
+      }
+      if (!fs.existsSync(BACKEND_LOCK_PATH)) {
+        hasLock = tryAcquireBackendLock()
+        if (hasLock) break
+      }
+      await new Promise((r) => setTimeout(r, 400))
     }
-    if (await checkHealth(port)) {
+    if (!hasLock && (await checkHealth(DEFAULT_PORT))) {
+      backendBaseUrl = `http://127.0.0.1:${DEFAULT_PORT}`
       return
     }
-    await new Promise((r) => setTimeout(r, 400))
   }
 
-  throw new Error(`Hết thời gian chờ FastAPI tại ${backendBaseUrl}.\n\n${logs.slice(-15).join("")}`)
+  try {
+    if (await checkHealth(DEFAULT_PORT)) {
+      backendBaseUrl = `http://127.0.0.1:${DEFAULT_PORT}`
+      return
+    }
+
+    const port = await findAvailablePort(DEFAULT_PORT)
+    backendBaseUrl = `http://127.0.0.1:${port}`
+
+    const { cmd, argsPrefix } = resolvePythonCommand()
+    const logs = []
+
+    backendProc = spawn(
+      cmd,
+      [...argsPrefix, "main:app", "--host", "127.0.0.1", "--port", String(port)],
+      {
+        cwd: BACKEND_DIR,
+        env: {
+          ...process.env,
+          PYTHONUNBUFFERED: "1",
+          SIGNBRIDGE_FRONTEND_DIST: FRONTEND_DIST_DIR,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    )
+
+    const captureLog = (chunk) => {
+      const text = chunk.toString("utf-8")
+      logs.push(text)
+      if (logs.length > 80) logs.shift()
+      process.stdout.write(`[backend] ${text}`)
+    }
+
+    backendProc.stdout?.on("data", captureLog)
+    backendProc.stderr?.on("data", captureLog)
+
+    let earlyExit = null
+    backendProc.once("exit", (code, signal) => {
+      earlyExit = `code=${code} signal=${signal}`
+      backendProc = null
+    })
+
+    const deadline = Date.now() + 45000
+    while (Date.now() < deadline) {
+      if (earlyExit) {
+        throw new Error(`Backend thoát sớm (${earlyExit}).\n\n${logs.slice(-15).join("")}`)
+      }
+      if (await checkHealth(port)) {
+        return
+      }
+      await new Promise((r) => setTimeout(r, 400))
+    }
+
+    throw new Error(`Hết thời gian chờ FastAPI tại ${backendBaseUrl}.\n\n${logs.slice(-15).join("")}`)
+  } finally {
+    if (hasLock) {
+      releaseBackendLock()
+    }
+  }
 }
 
 function stopBackend() {
@@ -170,7 +287,8 @@ function getLayoutDisplays() {
   return { primary, secondary, count: all.length }
 }
 
-function createPatientWindow(kioskId = activePatientKioskId) {
+function createPatientWindow(kioskId = activePatientKioskId, options = {}) {
+  const standalone = Boolean(options.standalone)
   const normKiosk = (kioskId || "MAY-1").trim().toUpperCase()
   activePatientKioskId = normKiosk
   const targetUrl = `${backendBaseUrl}/kiosk?kiosk=${encodeURIComponent(normKiosk)}`
@@ -192,19 +310,28 @@ function createPatientWindow(kioskId = activePatientKioskId) {
 
   const bounds = useSecondScreen
     ? secondary.bounds
-    : {
-        x: primary.workArea.x + Math.floor(primary.workArea.width * 0.48),
-        y: primary.workArea.y,
-        width: Math.floor(primary.workArea.width * 0.52),
-        height: primary.workArea.height,
-      }
+    : standalone
+      ? {
+          x: primary.workArea.x + Math.floor(primary.workArea.width * 0.5),
+          y: primary.workArea.y,
+          width: Math.floor(primary.workArea.width * 0.5),
+          height: primary.workArea.height,
+        }
+      : {
+          x: primary.workArea.x + Math.floor(primary.workArea.width * 0.48),
+          y: primary.workArea.y,
+          width: Math.floor(primary.workArea.width * 0.52),
+          height: primary.workArea.height,
+        }
 
   patientWindow = new BrowserWindow({
     x: bounds.x,
     y: bounds.y,
     width: bounds.width,
     height: bounds.height,
-    title: `SignBridge AI — Màn Hình Bệnh Nhân (${normKiosk})`,
+    title: standalone
+      ? `SignBridge AI — App Người Khám (${normKiosk})`
+      : `SignBridge AI — Màn Hình Bệnh Nhân (${normKiosk})`,
     autoHideMenuBar: true,
     fullscreen: useFullscreen,
     webPreferences: {
@@ -223,6 +350,10 @@ function createPatientWindow(kioskId = activePatientKioskId) {
 
   patientWindow.on("closed", () => {
     patientWindow = null
+    if (standalone && !isQuitting) {
+      isQuitting = true
+      app.quit()
+    }
   })
 
   void patientWindow.loadURL(targetUrl)
@@ -231,21 +362,31 @@ function createPatientWindow(kioskId = activePatientKioskId) {
 
 function createStaffWindow() {
   const { primary, secondary } = getLayoutDisplays()
+  const isSplitReception = DESKTOP_MODE === "reception"
   const bounds = secondary
     ? primary.workArea
-    : {
-        x: primary.workArea.x + Math.floor(primary.workArea.width * 0.08),
-        y: primary.workArea.y + Math.floor(primary.workArea.height * 0.05),
-        width: Math.min(1240, Math.floor(primary.workArea.width * 0.84)),
-        height: Math.floor(primary.workArea.height * 0.9),
-      }
+    : isSplitReception
+      ? {
+          x: primary.workArea.x,
+          y: primary.workArea.y,
+          width: Math.floor(primary.workArea.width * 0.5),
+          height: primary.workArea.height,
+        }
+      : {
+          x: primary.workArea.x + Math.floor(primary.workArea.width * 0.08),
+          y: primary.workArea.y + Math.floor(primary.workArea.height * 0.05),
+          width: Math.min(1240, Math.floor(primary.workArea.width * 0.84)),
+          height: Math.floor(primary.workArea.height * 0.9),
+        }
 
   staffWindow = new BrowserWindow({
     x: bounds.x,
     y: bounds.y,
     width: bounds.width,
     height: bounds.height,
-    title: "SignBridge AI — Bàn Tiếp Nhận Y Tế",
+    title: isSplitReception
+      ? "SignBridge AI — App Tiếp Nhận Y Tế"
+      : "SignBridge AI — Bàn Tiếp Nhận Y Tế",
     autoHideMenuBar: true,
     webPreferences: {
       preload: PRELOAD_PATH,
@@ -260,6 +401,9 @@ function createStaffWindow() {
 
   staffWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.includes("/kiosk")) {
+      if (isSplitReception) {
+        return { action: "deny" }
+      }
       try {
         const parsed = new URL(url, backendBaseUrl)
         const kiosk = parsed.searchParams.get("kiosk") || activePatientKioskId
@@ -370,13 +514,16 @@ function createDemoMultiWindows() {
 
 ipcMain.handle("signbridge:open-patient-screen", (_event, kioskId) => {
   const norm = (kioskId || "MAY-1").trim().toUpperCase()
+  if (DESKTOP_MODE === "reception") {
+    return { ok: true, kioskId: norm, external: true }
+  }
   const demoWin = demoPatientWindows.get(norm)
   if (demoWin && !demoWin.isDestroyed()) {
     demoWin.show()
     demoWin.focus()
     return { ok: true, kioskId: norm }
   }
-  if (process.env.SIGNBRIDGE_DEMO_MULTI === "1") {
+  if (DESKTOP_MODE === "demo4") {
     return { ok: true, kioskId: norm }
   }
   createPatientWindow(norm)
@@ -384,7 +531,11 @@ ipcMain.handle("signbridge:open-patient-screen", (_event, kioskId) => {
 })
 
 ipcMain.handle("signbridge:close-patient-screen", () => {
-  if (process.env.SIGNBRIDGE_DEMO_MULTI !== "1" && patientWindow && !patientWindow.isDestroyed()) {
+  if (
+    DESKTOP_MODE === "unified" &&
+    patientWindow &&
+    !patientWindow.isDestroyed()
+  ) {
     patientWindow.close()
     patientWindow = null
   }
@@ -424,12 +575,17 @@ app.whenReady().then(async () => {
     return
   }
 
-  if (process.env.SIGNBRIDGE_DEMO_MULTI === "1") {
+  if (DESKTOP_MODE === "demo4") {
     createDemoMultiWindows()
     return
   }
 
-  // Chế độ 1-1: chỉ mở cửa sổ nhân viên trước; cửa sổ người khám sẽ mở khi tạo/đẩy phiên
+  if (DESKTOP_MODE === "kiosk") {
+    createPatientWindow(INITIAL_KIOSK_ID, { standalone: true })
+    return
+  }
+
+  // Chế độ reception (chỉ app tiếp nhận) hoặc unified (tự mở cửa sổ bệnh nhân khi tạo/đẩy phiên)
   createStaffWindow()
 })
 

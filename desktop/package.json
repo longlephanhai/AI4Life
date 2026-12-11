@@ -7,6 +7,10 @@
   "scripts": {
     "start": "node launch.cjs",
     "start:dev": "node launch.cjs --no-sandbox",
+    "start:reception": "node launch.cjs --mode=reception",
+    "start:kiosk": "node launch.cjs --mode=kiosk",
+    "start:kiosk2": "node launch.cjs --mode=kiosk --kiosk=MAY-2",
+    "start:split": "node launch-split.cjs",
     "start:demo4": "SIGNBRIDGE_DEMO_MULTI=1 node launch.cjs",
     "start:demo4:dev": "SIGNBRIDGE_DEMO_MULTI=1 node launch.cjs --no-sandbox",
     "build:frontend": "npm --prefix ../frontend run build"
